@@ -1,0 +1,46 @@
+{
+  "model_version": 1,
+  "kind": "lorentz_motion",
+  "magnetic_sources": [
+    {
+      "id": "uniform_B",
+      "type": "uniform_magnetic_field",
+      "B_T": [0, 0, 0.5]
+    }
+  ],
+  "electric_sources": [
+    {
+      "id": "uniform_E",
+      "type": "uniform",
+      "field_N_C": [0, 2, 0],
+      "origin_m": [0, 0, 0]
+    }
+  ],
+  "particles": [
+    {
+      "id": "velocity_selected",
+      "mass_kg": 1e-6,
+      "charge_C": 1e-6,
+      "position_m": [0, 0, 0],
+      "velocity_m_s": [4, 0, 0]
+    },
+    {
+      "id": "cycloid_from_rest",
+      "mass_kg": 1e-6,
+      "charge_C": 1e-6,
+      "position_m": [0, 0, 0],
+      "velocity_m_s": [0, 0, 0]
+    },
+    {
+      "id": "helical_drift",
+      "mass_kg": 1e-6,
+      "charge_C": 1e-6,
+      "position_m": [0, 0, 0],
+      "velocity_m_s": [0, 0, 1]
+    }
+  ],
+  "time": {
+    "duration_s": 12.566370614359172,
+    "samples": 201
+  }
+}
