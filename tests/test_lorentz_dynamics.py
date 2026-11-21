@@ -198,3 +198,99 @@ def test_direct_api_refuses_subluminal_violation():
             Particle(mass_kg=1.0, charge_C=1.0, position_m=(0.0, 0.0, 0.0), velocity_m_s=(c, 0.0, 0.0)),
             np.linspace(0.0, 1.0, 10),
         )
+
+
+def test_zero_current_wire_matches_zero_uniform_field_beyond_probe_cap():
+    """Regression for PR #75 Finding 1: trajectories crossing x=1e5 m are not stopped by probe cap."""
+    base = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "electric_sources": [],
+        "particles": [
+            {
+                "id": "free_particle",
+                "mass_kg": 1.0,
+                "charge_C": 0.0,
+                "position_m": [99999.0, 0.0, 0.0],
+                "velocity_m_s": [2.0, 0.0, 0.0],
+            }
+        ],
+        "time": {"duration_s": 2.0, "samples": 21},
+    }
+    wire_model = dict(
+        base,
+        magnetic_sources=[
+            {
+                "id": "zero_wire",
+                "type": "infinite_straight_wire",
+                "origin_m": [0, 0, 0],
+                "axis_direction": [0, 0, 1],
+                "current_A": 0.0,
+            }
+        ],
+    )
+    uniform_model = dict(
+        base,
+        magnetic_sources=[
+            {"id": "zero_uniform", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 0.0]}
+        ],
+    )
+    r_wire = run(wire_model)
+    r_unif = run(uniform_model)
+    assert r_wire["status"] == "ok"
+    assert r_unif["status"] == "ok"
+    assert r_wire["trajectories"][0]["final_position_m"] == pytest.approx([100003.0, 0.0, 0.0], rel=1e-12, abs=0)
+    assert r_wire["trajectories"][0]["position_m"] == r_unif["trajectories"][0]["position_m"]
+
+
+def test_extreme_q_over_m_underflow_still_integrates_exact_cyclotron_and_rejects_unrepresentable():
+    """Regression for PR #75 Finding 2: exact Fraction acceleration avoids q/m underflow collapse."""
+    extreme_valid = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {"id": "huge_B", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 1e300]}
+        ],
+        "electric_sources": [],
+        "particles": [
+            {
+                "id": "cyclotron_extreme",
+                "mass_kg": 1e150,
+                "charge_C": 1e-200,
+                "position_m": [0.0, 0.0, 0.0],
+                "velocity_m_s": [1e-50, 0.0, 0.0],
+            }
+        ],
+        "time": {"duration_s": 1e50, "samples": 201, "velocity_atol_m_s": 1e-70},
+    }
+    report = run(extreme_valid)
+    assert report["status"] == "ok"
+    row = report["trajectories"][0]
+    assert row["status"] == "ok"
+    # Signed cyclotron omega = (q * B) / m = 1e-50 rad/s, omega * T = 1 rad
+    # x(T) = sin(1), y(T) = cos(1) - 1, z(T) = 0
+    assert row["final_position_m"] == pytest.approx([math.sin(1.0), math.cos(1.0) - 1.0, 0.0], rel=1e-8, abs=1e-10)
+    assert row["energy_balance"]["normalized_residual"] < 1e-9
+
+    # Truly unrepresentable nonzero acceleration (1e-350 m/s^2) must fail, not silently report ok
+    unrepresentable = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {"id": "unit_B", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 1.0]}
+        ],
+        "electric_sources": [],
+        "particles": [
+            {
+                "id": "underflow_accel",
+                "mass_kg": 1e150,
+                "charge_C": 1e-200,
+                "position_m": [0.0, 0.0, 0.0],
+                "velocity_m_s": [1.0, 0.0, 0.0],
+            }
+        ],
+        "time": {"duration_s": 1.0, "samples": 11},
+    }
+    r_fail = run(unrepresentable)
+    assert r_fail["status"] == "failed"
+    assert r_fail["trajectories"][0]["status"] == "numerical_error"

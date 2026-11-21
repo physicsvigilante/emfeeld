@@ -67,7 +67,10 @@ def _total_magnetic_field(magnetic_sources, position):
         raise FloatingPointError("nonfinite position during magnetic field evaluation")
     vectors = []
     for source in magnetic_sources:
-        sample = source.field_at(pos)
+        if hasattr(source, "field_at_unbounded"):
+            sample = source.field_at_unbounded(pos)
+        else:
+            sample = source.field_at(pos)
         vec = [float(x) for x in sample]
         if not all(math.isfinite(x) for x in vec):
             raise FloatingPointError("nonfinite magnetic field")
@@ -79,6 +82,39 @@ def _total_magnetic_field(magnetic_sources, position):
     if not all(math.isfinite(x) for x in total):
         raise FloatingPointError("nonfinite total magnetic field")
     return np.asarray(total, dtype=float)
+
+
+_ACCEL_TOL = Fraction(8 * math.ulp(1.0))
+
+
+def _lorentz_acceleration(q_over_m_frac: Fraction, velocity, b_field, e_field=None):
+    """Compute (q/m)(E + v x B) in exact Fractions before final float64 conversion.
+
+    Avoids intermediate q/m underflow/overflow when the combined acceleration is
+    representable, and raises FloatingPointError rather than silently collapsing
+    a nonzero acceleration component to zero or overflowing.
+    """
+    vx, vy, vz = (Fraction(float(x)) for x in velocity)
+    bx, by, bz = (Fraction(float(x)) for x in b_field)
+    cross = (vy * bz - vz * by, vz * bx - vx * bz, vx * by - vy * bx)
+    if e_field is not None:
+        ex, ey, ez = (Fraction(float(x)) for x in e_field)
+        total = (ex + cross[0], ey + cross[1], ez + cross[2])
+    else:
+        total = cross
+    accel = [0.0, 0.0, 0.0]
+    for idx, comp in enumerate(total):
+        exact = q_over_m_frac * comp
+        try:
+            val = float(exact)
+        except OverflowError as exc:
+            raise FloatingPointError("unrepresentable Lorentz acceleration") from exc
+        if not math.isfinite(val):
+            raise FloatingPointError("nonfinite Lorentz acceleration")
+        if exact and abs(Fraction(val) - exact) > abs(exact) * _ACCEL_TOL:
+            raise FloatingPointError("nonzero Lorentz acceleration component lost precision")
+        accel[idx] = val
+    return np.asarray(accel, dtype=float)
 
 
 def _validate_magnetic_sources(magnetic_sources):
@@ -128,18 +164,18 @@ def integrate_lorentz(
 
     _check_subluminal(particle.velocity_m_s, "initial velocity_m_s")
     initial = np.array((*particle.position_m, *particle.velocity_m_s), dtype=float)
-    q_over_m = particle.charge_C / particle.mass_kg
-    if not math.isfinite(q_over_m):
-        raise FloatingPointError("nonfinite charge-to-mass ratio")
+    q_over_m_frac = Fraction(particle.charge_C) / Fraction(particle.mass_kg)
 
     # Validate initial fields/potentials before entering the ODE solver.
-    _total_magnetic_field(sources, initial[:3])
+    b0 = _total_magnetic_field(sources, initial[:3])
+    e0 = None
     if electric_model is not None:
         with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
             e0 = electric_model.field(initial[:3])
             v0 = electric_model.potential(initial[:3])
         if not np.isfinite(e0).all() or not np.isfinite(v0).all():
             raise FloatingPointError("nonfinite initial electric field or potential")
+    _lorentz_acceleration(q_over_m_frac, initial[3:], b0, e0)
 
     def rhs(_t, state):
         if not np.isfinite(state).all():
@@ -148,17 +184,13 @@ def integrate_lorentz(
         v = state[3:]
         _check_subluminal(v, "velocity_m_s")
         b = _total_magnetic_field(sources, r)
-        with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
-            if electric_model is not None:
+        e = None
+        if electric_model is not None:
+            with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
                 e = electric_model.field(r)
-                if not np.isfinite(e).all():
-                    raise FloatingPointError("nonfinite electric field")
-                force_per_charge = e + np.cross(v, b)
-            else:
-                force_per_charge = np.cross(v, b)
-            accel = q_over_m * force_per_charge
-        if not np.isfinite(accel).all():
-            raise FloatingPointError("nonfinite acceleration")
+            if not np.isfinite(e).all():
+                raise FloatingPointError("nonfinite electric field")
+        accel = _lorentz_acceleration(q_over_m_frac, v, b, e)
         return np.concatenate((v, accel))
 
     solution = solve_ivp(

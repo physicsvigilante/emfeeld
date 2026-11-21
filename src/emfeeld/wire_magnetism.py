@@ -105,6 +105,20 @@ class InfiniteStraightWire:
             return (0.0, 0.0, 0.0)
         return tuple(_evaluate_exact_points(self, (exact_position_m,))[0])
 
+    def field_at_unbounded(self, position_m):
+        """Evaluate B at any finite 3-vector without the static probe ±1e5 m range cap."""
+        if _contains_raw_bool(position_m):
+            raise ValueError('magnetic field probes must not contain booleans')
+        if type(position_m) not in (list, tuple, np.ndarray) or len(position_m) != 3:
+            raise ValueError('magnetic probes must be finite three-vectors')
+        coords = tuple(float(x) for x in position_m)
+        if not all(math.isfinite(x) for x in coords):
+            raise ValueError('magnetic probes must be finite three-vectors')
+        if self.current_A == 0:
+            return (0.0, 0.0, 0.0)
+        exact_point = tuple(Fraction(x) for x in coords)
+        return tuple(_evaluate_exact_points(self, (exact_point,))[0])
+
 
 @dataclass(frozen=True)
 class WireState(InfiniteStraightWire):
@@ -197,7 +211,10 @@ def _evaluate_exact_points(state: InfiniteStraightWire, exact_points):
         dx, dy, dz = (p - o for p, o in zip(exact_point, origin))
         cross = (uy*dz - uz*dy, uz*dx - ux*dz, ux*dy - uy*dx)
         squared = sum(x*x for x in cross)
-        point_norm = Fraction(math.hypot(*(float(p) for p in exact_point)))
+        hypot_val = math.hypot(*(float(p) for p in exact_point))
+        if not math.isfinite(hypot_val):
+            raise ValueError('nonrepresentable magnetic probe norm')
+        point_norm = Fraction(hypot_val)
         uncertainty = resolution * (point_norm + origin_norm)
         if squared <= uncertainty**2:
             raise WireAxisError('magnetic field undefined on or numerically unresolved near ideal wire axis')
