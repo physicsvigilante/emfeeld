@@ -61,7 +61,7 @@ def _component_sum(values):
         return float(sum(map(Fraction.from_float, values)))
 
 
-def _probe(ident, position, sources, *, electric=False):
+def _probe(ident, position, sources, *, electric=False, exact_position=None):
     unit_key = "E_N_C" if electric else "B_T"
     total_key = "total_" + unit_key
     contributions = []
@@ -71,6 +71,8 @@ def _probe(ident, position, sources, *, electric=False):
             if electric:
                 with np.errstate(all="raise"):
                     sample = source.field(position)
+            elif exact_position is not None and hasattr(source, "field_at_exact"):
+                sample = source.field_at_exact(exact_position)
             else:
                 sample = source.field_at(position)
             vector = list(map(float, sample))
@@ -124,8 +126,8 @@ def _force_result(components, *, key="force_N", reason="unrepresentable_force"):
     return {"status": "ok", key: values}
 
 
-def _wire_force_observation(ident, wire_id, wire, distance_m, position, external_sources):
-    external = _probe(ident, position, external_sources)
+def _wire_force_observation(ident, wire_id, wire, distance_m, position, position_exact, external_sources):
+    external = _probe(ident, position, external_sources, exact_position=position_exact)
     row = dict(
         id=ident,
         wire_id=wire_id,
@@ -209,17 +211,20 @@ def evaluate(raw: bytes):
             distance = _number(record["axis_distance_m"], "axis_distance_m")
             if abs(distance) > 1e5:
                 raise ValueError("axis_distance_m outside bounded coordinate range")
-            position = tuple(float(Fraction(o) + Fraction(distance) * Fraction(t))
-                             for o, t in zip(wire.origin_m, wire.axis_direction))
+            position_exact = tuple(Fraction(o) + Fraction(distance) * Fraction(t)
+                                   for o, t in zip(wire.origin_m, wire.axis_direction))
+            if any(abs(x) > 100_000 for x in position_exact):
+                raise ValueError("wire observation position_m outside bounded coordinate range")
+            position = tuple(float(x) for x in position_exact)
             if any(not math.isfinite(x) or abs(x) > 1e5 for x in position):
                 raise ValueError("wire observation position_m outside bounded coordinate range")
-            wire_requests.append((ident, wire_id, wire, distance, position))
+            wire_requests.append((ident, wire_id, wire, distance, position, position_exact))
         wire_rows = [
             _wire_force_observation(
-                ident, wire_id, wire, distance, position,
+                ident, wire_id, wire, distance, position, position_exact,
                 [(sid, src) for sid, src in sources if sid != wire_id],
             )
-            for ident, wire_id, wire, distance, position in wire_requests
+            for ident, wire_id, wire, distance, position, position_exact in wire_requests
         ]
         good = sum(row["status"] == "ok" for row in wire_rows)
         return dict(

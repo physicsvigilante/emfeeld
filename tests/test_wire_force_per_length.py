@@ -300,3 +300,82 @@ def test_schema_refusals(change):
     change(model)
     with pytest.raises(ValueError):
         run(model)
+
+
+def test_crossing_wires_large_origin_preserves_exact_displacement():
+    """Regression for PR #74 P2: exact Fraction coordinates avoid float64 cancellation."""
+    model = {
+        "model_version": 4,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {
+                "id": "target_x",
+                "type": "infinite_straight_wire",
+                "origin_m": [100, 0, 0],
+                "axis_direction": [1, 0, 0],
+                "current_A": 1,
+            },
+            {
+                "id": "crossing_z",
+                "type": "infinite_straight_wire",
+                "origin_m": [100, 0, 0],
+                "axis_direction": [0, 0, 1],
+                "current_A": 5,
+            },
+        ],
+        "wire_force_observations": [
+            {"id": "ordinary", "wire_id": "target_x", "axis_distance_m": 2.0},
+            {"id": "astra_p2_pos", "wire_id": "target_x", "axis_distance_m": 4e-12},
+            {"id": "astra_p2_neg", "wire_id": "target_x", "axis_distance_m": -4e-12},
+            {"id": "unresolved_near", "wire_id": "target_x", "axis_distance_m": 1e-12},
+            {"id": "exact_cross", "wire_id": "target_x", "axis_distance_m": 0.0},
+        ],
+    }
+    report = run(model)
+    assert report["status"] == "partial"
+    rows = {r["id"]: r for r in report["wire_force_observations"]}
+
+    for obs_id, s in [("ordinary", 2.0), ("astra_p2_pos", 4e-12), ("astra_p2_neg", -4e-12)]:
+        row = rows[obs_id]
+        expected_fz = mu_0 * 5.0 / (2.0 * math.pi * s)
+        assert row["status"] == "ok"
+        assert row["external_B_T"] == pytest.approx([0.0, expected_fz, 0.0], rel=2e-15, abs=0)
+        assert row["force_per_length_N_per_m"] == pytest.approx([0.0, 0.0, expected_fz], rel=2e-15, abs=0)
+
+    for obs_id in ("unresolved_near", "exact_cross"):
+        row = rows[obs_id]
+        assert row["status"] == "domain_error"
+        assert row["external_B_T"] is None
+        assert row["force_per_length_N_per_m"] is None
+
+
+def test_crossing_wires_tiny_separation_at_origin():
+    s = 1e-20
+    model = {
+        "model_version": 4,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {
+                "id": "target_x",
+                "type": "infinite_straight_wire",
+                "origin_m": [0, 0, 0],
+                "axis_direction": [1, 0, 0],
+                "current_A": 1,
+            },
+            {
+                "id": "crossing_z",
+                "type": "infinite_straight_wire",
+                "origin_m": [0, 0, 0],
+                "axis_direction": [0, 0, 1],
+                "current_A": 5,
+            },
+        ],
+        "wire_force_observations": [
+            {"id": "tiny", "wire_id": "target_x", "axis_distance_m": s},
+        ],
+    }
+    report = run(model)
+    assert report["status"] == "ok"
+    row = report["wire_force_observations"][0]
+    expected_fz = mu_0 * 5.0 / (2.0 * math.pi * s)
+    assert row["force_per_length_N_per_m"] == pytest.approx([0.0, 0.0, expected_fz], rel=2e-15, abs=0)
