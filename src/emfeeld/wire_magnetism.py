@@ -94,6 +94,17 @@ class InfiniteStraightWire:
     def field_at(self, position_m):
         return magnetic_field(self, position_m)
 
+    def field_at_exact(self, exact_position_m):
+        """Evaluate B at an exact rational 3-vector without pre-rounding to float64."""
+        if (type(exact_position_m) not in (list, tuple) or len(exact_position_m) != 3
+                or not all(isinstance(x, Fraction) for x in exact_position_m)):
+            raise ValueError('exact magnetic probe must be a three-tuple of Fractions')
+        if any(abs(x) > 100_000 for x in exact_position_m):
+            raise ValueError('magnetic probe outside bounded coordinate range')
+        if self.current_A == 0:
+            return (0.0, 0.0, 0.0)
+        return tuple(_evaluate_exact_points(self, (exact_position_m,))[0])
+
 
 @dataclass(frozen=True)
 class WireState(InfiniteStraightWire):
@@ -171,6 +182,40 @@ def _contains_raw_bool(value):
     return False
 
 
+def _evaluate_exact_points(state: InfiniteStraightWire, exact_points):
+    # B = (mu0 I / 2pi) |u| (u x d) / |u x d|². Keep the determinants
+    # and division exact for the represented coordinates: components smaller
+    # than intermediate float64 range can survive in the final SI vector.
+    ux, uy, uz = map(Fraction, state.axis_direction)
+    origin = tuple(map(Fraction, state.origin_m))
+    origin_norm = Fraction(math.hypot(*state.origin_m))
+    axis_norm = Fraction(math.hypot(*state.axis_direction))
+    coefficient = Fraction(mu_0 * state.current_A / (2 * math.pi)) * axis_norm
+    resolution = Fraction(64 * math.ulp(1.0)) * axis_norm
+    vectors = []
+    for exact_point in exact_points:
+        dx, dy, dz = (p - o for p, o in zip(exact_point, origin))
+        cross = (uy*dz - uz*dy, uz*dx - ux*dz, ux*dy - uy*dx)
+        squared = sum(x*x for x in cross)
+        point_norm = Fraction(math.hypot(*(float(p) for p in exact_point)))
+        uncertainty = resolution * (point_norm + origin_norm)
+        if squared <= uncertainty**2:
+            raise WireAxisError('magnetic field undefined on or numerically unresolved near ideal wire axis')
+        vector = [0.0, 0.0, 0.0]
+        try:
+            for index, x in enumerate(cross):
+                component = coefficient * x / squared
+                value = float(component)
+                if component and abs(value) < np.finfo(float).tiny and abs(
+                        Fraction(value) / component - 1) > 8 * math.ulp(1.0):
+                    raise ValueError('nonzero magnetic field component lost precision')
+                vector[index] = value
+        except OverflowError as exc:
+            raise ValueError('nonrepresentable magnetic field') from exc
+        vectors.append(vector)
+    return vectors
+
+
 def magnetic_field(state: InfiniteStraightWire, points_m):
     """Field B in tesla at physical points, not a visualization arrow.
 
@@ -189,34 +234,9 @@ def magnetic_field(state: InfiniteStraightWire, points_m):
         raise ValueError('magnetic probe outside bounded coordinate range')
     if state.current_A == 0:
         return np.zeros(points.shape, dtype=float)
-    # B = (mu0 I / 2pi) |u| (u x d) / |u x d|Â². Keep the determinants
-    # and division exact for the represented coordinates: components smaller
-    # than intermediate float64 range can survive in the final SI vector.
-    ux, uy, uz = map(Fraction, state.axis_direction)
-    origin = tuple(map(Fraction, state.origin_m))
-    origin_norm = Fraction(math.hypot(*state.origin_m))
-    axis_norm = Fraction(math.hypot(*state.axis_direction))
-    coefficient = Fraction(mu_0 * state.current_A / (2 * math.pi)) * axis_norm
-    resolution = Fraction(64 * math.ulp(1.0)) * axis_norm
-    field = np.empty(points.shape, dtype=float)
-    for point, vector in zip(points.reshape(-1, 3), field.reshape(-1, 3)):
-        dx, dy, dz = (Fraction(float(x)) - o for x, o in zip(point, origin))
-        cross = (uy*dz - uz*dy, uz*dx - ux*dz, ux*dy - uy*dx)
-        squared = sum(x*x for x in cross)
-        uncertainty = resolution * (Fraction(math.hypot(*point)) + origin_norm)
-        if squared <= uncertainty**2:
-            raise WireAxisError('magnetic field undefined on or numerically unresolved near ideal wire axis')
-        try:
-            for index, x in enumerate(cross):
-                component = coefficient * x / squared
-                value = float(component)
-                if component and abs(value) < np.finfo(float).tiny and abs(
-                        Fraction(value) / component - 1) > 8 * math.ulp(1.0):
-                    raise ValueError('nonzero magnetic field component lost precision')
-                vector[index] = value
-        except OverflowError as exc:
-            raise ValueError('nonrepresentable magnetic field') from exc
-    return field
+    exact_points = [tuple(Fraction(float(x)) for x in point) for point in points.reshape(-1, 3)]
+    vectors = _evaluate_exact_points(state, exact_points)
+    return np.asarray(vectors, dtype=float).reshape(points.shape)
 
 
 def sample_ampere_loop(state: WireState):
