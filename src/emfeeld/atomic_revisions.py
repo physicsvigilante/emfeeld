@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from .model_revisions import (DEFAULTS, INTENTS, STRENGTHS, RevisionError,
-    _origin, encode, exact_keys, identifier, validate_snapshot)
-from .scene import source_from_dict, source_keys
+from .model_revisions import (INTENTS, RevisionError, _origin,
+    allowed_property_edits, encode, exact_keys, identifier,
+    validate_and_expand_particle, validate_and_expand_source, validate_snapshot)
 from .structural_revisions import _known_identities, _structural_writer
 
 
@@ -51,13 +51,9 @@ def _property(parent, member, origin, result):
     role = row['role']
     if member['expected_role'] != role:
         raise RevisionError('wrong_role', 'property target has a different role')
-    allowed = {'component_property': set(), 'initial_condition': set(), 'external_input': set()}
-    if role == 'source':
-        allowed['component_property'] = set(STRENGTHS) | {'radius_m', 'center_m', 'direction', 'normal'}
-        allowed['external_input'] = {'field_N_C' if parent['kind'] == 'electric' else 'field_m_s2'}
-    else:
-        allowed['component_property'] = {'mass_kg'} | ({'charge_C'} if parent['kind'] == 'electric' else set())
-        allowed['initial_condition'] = {'position_m', 'velocity_m_s'}
+    allowed = allowed_property_edits(
+        parent['kind'], role, row['properties'].get('type') if role == 'source' else None
+    )
     prop = member['property']
     category = member['category']
     if (not isinstance(prop, str) or not isinstance(category, str)
@@ -83,35 +79,9 @@ def _structural(parent, member, origin, result, known):
             raise RevisionError('identity_conflict',
                 'physical ID was already used in an accepted ancestor or sibling')
         if role == 'source':
-            props = deepcopy(member['source'])
-            source_from_dict(parent['kind'], props)
-            provenance = {key: deepcopy(origin) for key in props}
-            for key in source_keys(parent['kind'], props['type'])[1]:
-                if key not in props:
-                    props[key] = deepcopy(DEFAULTS[key])
-                    provenance[key] = {
-                        'origin': 'source_convention',
-                        'reason': 'Expanded existing scene-v1 parser default, not a source given',
-                        'evidence': f'scene-v1 default for source.{key}',
-                    }
+            props, provenance = validate_and_expand_source(parent['kind'], member['source'], origin)
         else:
-            props = deepcopy(member['particle'])
-            required = ('mass_kg', 'position_m', 'velocity_m_s')
-            if parent['kind'] == 'electric':
-                exact_keys(props, (*required, 'charge_C'))
-            else:
-                exact_keys(props, required, ('charge_C',))
-                if 'charge_C' in props and props['charge_C'] != 0:
-                    raise RevisionError('unsupported_physics',
-                        'gravitational charge is not electric/gravity coupling')
-            provenance = {key: deepcopy(origin) for key in props}
-            if parent['kind'] == 'gravity' and 'charge_C' not in props:
-                props['charge_C'] = 0.
-                provenance['charge_C'] = {
-                    'origin': 'source_convention',
-                    'reason': 'Expanded existing gravity test-particle default; no electric coupling',
-                    'evidence': 'scene-v1 Particle.charge_C default 0',
-                }
+            props, provenance = validate_and_expand_particle(parent['kind'], member['particle'], origin)
         result['entities'][target] = {
             'role': role, 'properties': props, 'provenance': provenance,
         }

@@ -8,7 +8,8 @@ from __future__ import annotations
 from copy import deepcopy
 
 from .model_revisions import (INTENTS, RevisionError, _origin, encode,
-                              exact_keys, identifier, validate_snapshot)
+                              exact_keys, identifier, validate_and_expand_particle,
+                              validate_snapshot)
 from .structural_revisions import _known_identities, _structural_writer
 
 
@@ -48,23 +49,7 @@ def _candidate(parent, proposal, reference, known):
         if target in known:
             raise RevisionError('identity_conflict',
                 'particle ID was used by a source or particle in an accepted ancestor or sibling')
-        props = deepcopy(proposal['particle'])
-        required = ('mass_kg', 'position_m', 'velocity_m_s')
-        # Electric charge is an explicit physical condition, never an implicit
-        # neutral-particle assumption in the electric regime.
-        if parent['kind'] == 'electric':
-            exact_keys(props, (*required, 'charge_C'))
-        else:
-            exact_keys(props, required, ('charge_C',))
-            if 'charge_C' in props and props['charge_C'] != 0:
-                raise RevisionError('unsupported_physics',
-                    'charge on a gravitational test body is ignored, not electric/gravity coupling')
-        provenance = {key: deepcopy(origin) for key in props}
-        if parent['kind'] == 'gravity' and 'charge_C' not in props:
-            props['charge_C'] = 0.
-            provenance['charge_C'] = {'origin': 'source_convention',
-                'reason': 'Expanded existing gravity test-particle default; no electric coupling',
-                'evidence': 'scene-v1 Particle.charge_C default 0'}
+        props, provenance = validate_and_expand_particle(parent['kind'], proposal['particle'], origin)
         result['entities'][target] = {'role': 'particle', 'properties': props,
                                       'provenance': provenance}
         result['particle_order'].append(target)

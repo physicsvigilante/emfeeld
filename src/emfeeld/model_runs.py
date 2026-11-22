@@ -17,8 +17,77 @@ from .output_safety import protect_saved_evidence
 
 from . import study
 from .model_revisions import (ModelStore, RevisionError, REQUIREMENTS, decode, encode,
-    exact_keys, identifier, identity, put, scene_data, sha256, text, validate_snapshot)
+    exact_keys, identifier, identity, lorentz_packet_data, magnetic_packet_data,
+    put, scene_data, sha256, text, validate_snapshot)
 from .observations import packet_from_dict, run_packet, _number
+
+LORENTZ_QUANTITIES = {
+    'position': 'm',
+    'velocity': 'm/s',
+    'speed': 'm/s',
+    'kinetic_energy': 'J',
+    'potential_energy': 'J',
+    'total_energy': 'J',
+}
+
+
+def _magnetic_observation_rows(report: dict) -> dict:
+    """Normalize static_magnetic_field probes into study._comparisons rows."""
+    rows = []
+    for p in report.get('probes', []):
+        if p.get('status') == 'ok':
+            rows.append({'id': p['probe_id'], 'status': 'ok', 'unit': 'T', 'value': p['total_B_T']})
+        else:
+            rows.append({'id': p['probe_id'], 'status': p.get('status', 'error'),
+                         'unit': 'T', 'reason': p.get('reason', '')})
+    return {'results': rows}
+
+
+def _lorentz_electric_gauge_signature(revision: dict) -> dict[str, tuple]:
+    """Source-ID-keyed potential-reference parameters for electric uniform/line sources."""
+    sig: dict[str, tuple] = {}
+    for sid in revision['source_order']:
+        props = revision['entities'][sid]['properties']
+        stype = props.get('type')
+        if stype == 'uniform':
+            sig[sid] = ('uniform', tuple(float(x) for x in props['origin_m']))
+        elif stype == 'line':
+            sig[sid] = ('line', float(props['reference_radius_m']))
+    return sig
+
+
+def _extract_lorentz_observations(report: dict, investigation: dict) -> list[dict]:
+    """Extract named trajectory_sample observations from a saved lorentz_motion report (no re-solve)."""
+    by_id = {row['id']: row for row in report.get('trajectories', [])}
+    rows = []
+    for req in investigation['observations']:
+        pid = req['particle_id']
+        qty = req['quantity']
+        idx = req['sample_index']
+        unit = LORENTZ_QUANTITIES[qty]
+        tr = by_id[pid]
+        if tr['status'] != 'ok':
+            rows.append({'id': req['id'], 'type': 'trajectory_sample', 'particle_id': pid,
+                         'quantity': qty, 'sample_index': idx, 'unit': unit,
+                         'status': tr['status'], 'reason': tr.get('reason', 'trajectory_unavailable')})
+            continue
+        t = float(tr['time_s'][idx])
+        if qty == 'position':
+            val = list(tr['position_m'][idx])
+        elif qty == 'velocity':
+            val = list(tr['velocity_m_s'][idx])
+        elif qty == 'speed':
+            val = float(np.linalg.norm(np.asarray(tr['velocity_m_s'][idx], dtype=float)))
+        elif qty == 'kinetic_energy':
+            val = float(tr['kinetic_J'][idx])
+        elif qty == 'potential_energy':
+            val = float(tr['potential_J'][idx])
+        else:
+            val = float(tr['kinetic_J'][idx] + tr['potential_J'][idx])
+        rows.append({'id': req['id'], 'type': 'trajectory_sample', 'particle_id': pid,
+                     'quantity': qty, 'sample_index': idx, 'time_s': t, 'unit': unit,
+                     'status': 'ok', 'value': val})
+    return rows
 
 
 def _presentation(data, revision):
@@ -73,15 +142,26 @@ def lower(revision, investigation, analysis, presentation):
     identifier(investigation['id'])
     if investigation['model_id'] != revision['model_id']:
         raise RevisionError('wrong_model', 'investigation belongs to another physical model')
-    exact_keys(analysis, ('analysis_version', 'id', 'mode'), ('duration_s', 'samples', 'checks'))
+    kind = revision['kind']
+    analysis_optional = ('duration_s', 'samples', 'checks', 'max_step_s') if kind == 'lorentz_motion' else ('duration_s', 'samples', 'checks')
+    exact_keys(analysis, ('analysis_version', 'id', 'mode'), analysis_optional)
     if type(analysis['analysis_version']) is not int or analysis['analysis_version'] != 1:
         raise ValueError('only analysis_version 1 is supported')
     identifier(analysis['id'])
     mode = analysis['mode']
     if mode not in ('static', 'trajectory'):
         raise RevisionError('unsupported_analysis', 'only prescribed static probes and existing test trajectories are qualified')
+    if kind == 'static_magnetic_field' and mode != 'static':
+        raise RevisionError('unsupported_analysis', 'static_magnetic_field models support only static probe analyses')
+    if kind == 'lorentz_motion' and mode != 'trajectory':
+        raise RevisionError('unsupported_analysis', 'lorentz_motion models support trajectory analyses; use static_magnetic_field for static probes')
     if mode == 'trajectory':
-        exact_keys(analysis, ('analysis_version', 'id', 'mode', 'duration_s', 'samples', 'checks'))
+        if kind == 'lorentz_motion':
+            exact_keys(analysis, ('analysis_version', 'id', 'mode', 'duration_s', 'samples', 'checks'), ('max_step_s',))
+            if 'max_step_s' in analysis:
+                _number(analysis['max_step_s'], 'max_step_s', positive=True)
+        else:
+            exact_keys(analysis, ('analysis_version', 'id', 'mode', 'duration_s', 'samples', 'checks'))
         exact_keys(analysis['checks'], ('position_atol_m', 'velocity_atol_m_s', 'rtol', 'max_normalized_energy_drift'))
         for key, value in analysis['checks'].items():
             _number(value, key, positive=True)
@@ -108,6 +188,76 @@ def lower(revision, investigation, analysis, presentation):
     requests = deepcopy(investigation['observations'])
     if not isinstance(requests, list) or not requests:
         raise ValueError('investigation observations must be a nonempty array')
+    if kind == 'static_magnetic_field':
+        seen_obs = set()
+        probes = []
+        for request in requests:
+            if not isinstance(request, dict):
+                raise ValueError('observation must be an object')
+            if 'particle_index' in request:
+                raise RevisionError('positional_reference', 'new investigations must not use positional particle_index')
+            if 'particle_id' in request:
+                raise RevisionError('wrong_role', 'static world-coordinate observations do not bind a particle')
+            exact_keys(request, ('id', 'type', 'position_m'))
+            if request['type'] != 'magnetic_field':
+                raise RevisionError('unsupported_analysis', 'static_magnetic_field investigations support magnetic_field probes')
+            oid = identifier(request['id'])
+            if oid in seen_obs:
+                raise ValueError(f'duplicate observation id: {oid}')
+            seen_obs.add(oid)
+            probes.append({'id': oid, 'position_m': request['position_m']})
+        packet = magnetic_packet_data(revision, probes)
+        from .magnetic_probes import validate_model as validate_magnetic_model
+        validate_magnetic_model(packet)
+        return packet, {'sources': source_map, 'particles': particle_map,
+                        'world_coordinate_probes': True, 'physical_time_origin_s': 0.,
+                        'plan': 'rebuild_existing_source_assembly; fresh requested calculations',
+                        'analysis_mode': mode, 'cached_cross_revision_results': False}
+    if kind == 'lorentz_motion':
+        seen_obs = set()
+        samples = analysis['samples']
+        if type(samples) is not int:
+            raise ValueError('samples must be an integer')
+        for request in requests:
+            if not isinstance(request, dict):
+                raise ValueError('observation must be an object')
+            if 'particle_index' in request:
+                raise RevisionError('positional_reference', 'new investigations must address physical particle_id, not array indices')
+            exact_keys(request, ('id', 'type', 'particle_id', 'quantity', 'sample_index'))
+            if request['type'] != 'trajectory_sample':
+                raise RevisionError('unsupported_analysis', 'lorentz_motion investigations support trajectory_sample observations')
+            oid = identifier(request['id'])
+            if oid in seen_obs:
+                raise ValueError(f'duplicate observation id: {oid}')
+            seen_obs.add(oid)
+            pid = request['particle_id']
+            if not isinstance(pid, str) or pid not in particle_map:
+                raise RevisionError('wrong_role', 'missing or wrong-role named particle reference')
+            if request['quantity'] not in LORENTZ_QUANTITIES:
+                raise ValueError(f'unsupported lorentz trajectory quantity: {request["quantity"]}')
+            sidx = request['sample_index']
+            if type(sidx) is not int or not 0 <= sidx < samples:
+                raise ValueError('sample_index must be an integer within 0..samples-1')
+        time_spec = {
+            'duration_s': analysis['duration_s'],
+            'samples': samples,
+            'rtol': analysis['checks']['rtol'],
+            'position_atol_m': analysis['checks']['position_atol_m'],
+            'velocity_atol_m_s': analysis['checks']['velocity_atol_m_s'],
+        }
+        if 'max_step_s' in analysis:
+            time_spec['max_step_s'] = analysis['max_step_s']
+        packet = lorentz_packet_data(revision, time_spec)
+        from .lorentz_dynamics import validate_model as validate_lorentz_model
+        validate_lorentz_model(packet)
+        magnetic_map = {s['id']: i for i, s in enumerate(packet['magnetic_sources'])}
+        electric_map = {s['id']: i for i, s in enumerate(packet['electric_sources'])}
+        return packet, {'sources': {'magnetic_sources': magnetic_map, 'electric_sources': electric_map},
+                        'revision_source_order': source_map,
+                        'particles': particle_map,
+                        'world_coordinate_probes': True, 'physical_time_origin_s': 0.,
+                        'plan': 'rebuild_existing_source_assembly; fresh requested calculations',
+                        'analysis_mode': mode, 'cached_cross_revision_results': False}
     for request in requests:
         if not isinstance(request, dict):
             raise ValueError('observation must be an object')
@@ -173,20 +323,61 @@ def execute(store_path, reference_path, investigation_path, analysis_path, prese
         # without a completion/integrity marker, never relabelled unsupported physics.
         put(output/'mapping.json', encode(mapping))
         native_dir = output/'native'; native_dir.mkdir()
-        if analysis['mode'] == 'trajectory' or not packet['scene']['particles']:
-            # Empty-particle static scenes can retain an empty capture without
-            # integrating. A fields-only query must not propagate unrequested bodies.
-            result, report = study._capture(native_dir, packet, analysis.get('checks', {}))
+        if revision['kind'] == 'static_magnetic_field':
+            from .magnetic_probes import evaluate as evaluate_magnetic
+            packet_bytes = encode(packet)
+            put(native_dir/'packet.json', packet_bytes)
+            report = evaluate_magnetic(packet_bytes)
+            put(native_dir/'result.json', encode(report))
+            result = {
+                'request_statuses': {p['probe_id']: p['status'] for p in report['probes']},
+                'unfulfilled_requests': {p['probe_id']: p['status'] for p in report['probes'] if p['status'] != 'ok'},
+                'render_ready': False,
+                'numerical_checks_passed': report['status'] == 'ok',
+                'verification_scope': 'native static_magnetic_field evaluation; no independent per-run reference implied',
+            }
+            complete = not result['unfulfilled_requests'] and result['numerical_checks_passed']
+        elif revision['kind'] == 'lorentz_motion':
+            from .lorentz_dynamics import evaluate as evaluate_lorentz
+            packet_bytes = encode(packet)
+            put(native_dir/'packet.json', packet_bytes)
+            report = evaluate_lorentz(packet_bytes)
+            put(native_dir/'result.json', encode(report))
+            obs_rows = _extract_lorentz_observations(report, inv)
+            put(native_dir/'observations.json', encode({'input_sha256': report['input_sha256'], 'results': obs_rows}))
+            max_drift_limit = float(analysis['checks']['max_normalized_energy_drift'])
+            drift_ok = all(
+                tr['status'] == 'ok'
+                and tr.get('normalized_energy_drift') is not None
+                and tr['normalized_energy_drift'] <= max_drift_limit
+                for tr in report['trajectories']
+            )
+            unfulfilled = {r['id']: r['status'] for r in obs_rows if r['status'] != 'ok'}
+            checks_ok = (report['status'] == 'ok') and drift_ok
+            complete = not unfulfilled and checks_ok
+            result = {
+                'request_statuses': {r['id']: r['status'] for r in obs_rows},
+                'unfulfilled_requests': unfulfilled,
+                'render_ready': complete,
+                'numerical_checks_passed': checks_ok,
+                'energy_drift_within_tolerance': drift_ok,
+                'verification_scope': 'native DOP853 Lorentz trajectory integration and energy-balance check; no independent per-run reference implied',
+            }
         else:
-            report = run_packet(packet)  # no full-scene capture and no integration
-            put(native_dir/'packet.json', encode(packet)); put(native_dir/'result.json', encode(report))
-            result = {'request_statuses': {r['id']: r['status'] for r in report['results']},
-                      'render_ready': False, 'numerical_checks_passed': True,
-                      'verification_scope': 'native analytic evaluation; no independent per-run reference implied'}
-        result['unfulfilled_requests'] = {
-            r['id']: r['status'] if r['status'] != 'ok' else 'reference_mismatch'
-            for r in report['results'] if r['status'] != 'ok' or r.get('check', {}).get('passed') is False}
-        complete = not result['unfulfilled_requests'] and result['numerical_checks_passed']
+            if analysis['mode'] == 'trajectory' or not packet['scene']['particles']:
+                # Empty-particle static scenes can retain an empty capture without
+                # integrating. A fields-only query must not propagate unrequested bodies.
+                result, report = study._capture(native_dir, packet, analysis.get('checks', {}))
+            else:
+                report = run_packet(packet)  # no full-scene capture and no integration
+                put(native_dir/'packet.json', encode(packet)); put(native_dir/'result.json', encode(report))
+                result = {'request_statuses': {r['id']: r['status'] for r in report['results']},
+                          'render_ready': False, 'numerical_checks_passed': True,
+                          'verification_scope': 'native analytic evaluation; no independent per-run reference implied'}
+            result['unfulfilled_requests'] = {
+                r['id']: r['status'] if r['status'] != 'ok' else 'reference_mismatch'
+                for r in report['results'] if r['status'] != 'ok' or r.get('check', {}).get('passed') is False}
+            complete = not result['unfulfilled_requests'] and result['numerical_checks_passed']
         summary.update(result, status='complete' if complete else 'partial', execution_complete=complete,
                        mode=analysis['mode'], plan=mapping['plan'])
     put(output/'summary.json', encode(summary))
@@ -228,12 +419,22 @@ def inspect_run(output, *, expected_reference=None):
     summary = decode((output/'summary.json').read_bytes())
     if summary['status'] == 'rejected':
         return run, revision, summary, None
-    packet, mapping = lower(revision, decode((output/'investigation.json').read_bytes()),
+    inv = decode((output/'investigation.json').read_bytes())
+    packet, mapping = lower(revision, inv,
                             decode((output/'analysis.json').read_bytes()), decode((output/'presentation.json').read_bytes()))
-    if packet != decode((output/'native/packet.json').read_bytes()) or mapping != decode((output/'mapping.json').read_bytes()):
+    packet_raw = (output/'native/packet.json').read_bytes()
+    if packet != decode(packet_raw) or mapping != decode((output/'mapping.json').read_bytes()):
         raise RevisionError('wrong_revision', 'native input or physical ID mapping belongs to another revision')
     report = decode((output/'native/result.json').read_bytes())
-    if report['input'] != packet:
+    if revision['kind'] in ('static_magnetic_field', 'lorentz_motion'):
+        if report.get('input_sha256') != sha256(packet_raw):
+            raise RevisionError('wrong_revision', 'native results belong to another generated packet')
+        if revision['kind'] == 'lorentz_motion':
+            recorded_obs = decode((output/'native/observations.json').read_bytes())
+            expected_obs = {'input_sha256': report['input_sha256'], 'results': _extract_lorentz_observations(report, inv)}
+            if recorded_obs != expected_obs:
+                raise RevisionError('wrong_revision', 'recorded lorentz observations disagree with native results')
+    elif report['input'] != packet:
         raise RevisionError('wrong_revision', 'native results belong to another generated packet')
     return run, revision, summary, report
 
@@ -247,21 +448,92 @@ def compare_runs(left, right):
     if ai['observations'] != bi['observations'] or ar['kind'] != br['kind']:
         raise RevisionError('incompatible_observations', 'world-coordinate measurements and units must match')
     # Initial slice forbids gauge/frame/source-type changes. Event times are NOT aligned.
+    if ar['kind'] == 'static_magnetic_field':
+        measurements = study._comparisons(_magnetic_observation_rows(av or {}), _magnetic_observation_rows(bv or {}))
+    elif ar['kind'] == 'lorentz_motion':
+        left_obs = decode((Path(left)/'native/observations.json').read_bytes()) if av is not None else {}
+        right_obs = decode((Path(right)/'native/observations.json').read_bytes()) if bv is not None else {}
+        measurements = study._comparisons(left_obs, right_obs)
+        if _lorentz_electric_gauge_signature(ar) != _lorentz_electric_gauge_signature(br):
+            qty_by_id = {req['id']: req['quantity'] for req in ai['observations']}
+            for row in measurements:
+                if qty_by_id.get(row['id']) in ('potential_energy', 'total_energy'):
+                    row['potential_gauge_compatible'] = False
+                    if row.get('comparison') == 'variant_minus_baseline':
+                        row['comparison'] = 'incompatible_potential_gauge'
+                        row['reason'] = 'electric potential reference (uniform origin_m or line reference_radius_m) differs between scenarios'
+                        for key in ('difference', 'baseline', 'variant', 'time_s', 'unit'):
+                            row.pop(key, None)
+    else:
+        measurements = study._comparisons(av or {}, bv or {})
     return {'left_run': a['run_id'], 'right_run': b['run_id'],
             'left_revision': a['reference'], 'right_revision': b['reference'],
-            'measurements': study._comparisons(av or {}, bv or {}),
+            'measurements': measurements,
             'meaning': 'Separate scenarios; energy differences do not model charging or accretion work.'}
 
 
 def present_run(output, *, presentation_path=None, sample_index=0, screenshot_directory=None):
     """A separate presentation of one sealed run; snapshots never change source state."""
-    from .viewer import make_plotter
-    run, revision, summary, _ = inspect_run(output)
+    run, revision, summary, report = inspect_run(output)
     if not summary.get('render_ready'):
         raise RevisionError('preview_unavailable', 'this run has no complete checked trajectories; static measurements remain available')
-    scene, trajectories = study.load_recorded(Path(output)/'native')
     presentation = decode(Path(presentation_path).read_bytes()) if presentation_path else decode((Path(output)/'presentation.json').read_bytes())
     _presentation(presentation, revision)
+    if revision['kind'] == 'lorentz_motion':
+        from .lorentz_presentation import prepare_from_report
+        from .lorentz_view import render_lorentz_pyvista
+        pres_data = prepare_from_report(
+            report,
+            source_model_raw=(Path(output)/'native/packet.json').read_bytes(),
+            source_mode=f'Model {revision["model_id"]} / {revision["revision_id"]} / {run["run_id"]} (recorded; no re-solve)',
+            title=f'Model: {revision["model_id"]} | Revision: {revision["revision_id"]} | Run: {run["run_id"]}',
+        )
+        # Honor accepted framing bounds and explicit entity_order overrides without re-solving.
+        traj_order = pres_data.trajectories
+        src_order = pres_data.sources
+        if 'entity_order' in presentation:
+            rank = {key: i for i, key in enumerate(presentation['entity_order'])}
+            traj_order = tuple(sorted(traj_order, key=lambda t: rank.get(t.id, len(rank))))
+            src_order = tuple(sorted(src_order, key=lambda s: rank.get(s.id, len(rank))))
+        pres_data = replace(
+            pres_data,
+            bounds_m=tuple(float(x) for x in presentation['bounds_m']),
+            trajectories=traj_order,
+            sources=src_order,
+        )
+        if type(sample_index) is not int or not 0 <= sample_index < pres_data.samples:
+            raise ValueError('sample index must select a recorded state')
+        dest = Path(screenshot_directory) if screenshot_directory is not None else None
+        if dest is not None:
+            if dest.resolve().is_relative_to(Path(output).resolve()):
+                raise ValueError('presentation output must be outside the sealed run')
+            protect_saved_evidence(dest)
+            dest.mkdir(parents=True, exist_ok=False)
+        plot = render_lorentz_pyvista(pres_data, off_screen=dest is not None,
+                                      replay_seconds=presentation.get('replay_seconds', 12.))
+        try:
+            if 'camera' in presentation:
+                plot.subplot(0, 0)
+                plot.camera_position = presentation['camera']
+            if dest is None:
+                plot.show()
+            else:
+                plot.show(auto_close=False)
+                time_val = float(pres_data.time_s[sample_index])
+                plot._emfeeld_playback.seek(time_val)
+                plot.screenshot(str(dest/'frame.png'))
+                put(dest/'presentation.json', encode({
+                    'run_id': run['run_id'], 'reference': run['reference'],
+                    'run_integrity_sha256': sha256((Path(output)/'integrity.json').read_bytes()),
+                    'settings': presentation, 'sample_index': sample_index, 'time_s': time_val,
+                    'frame_sha256': sha256((dest/'frame.png').read_bytes()),
+                    'meaning': 'Recorded sample; no reintegration or interpolation; not teacher acceptance.',
+                }))
+        finally:
+            plot.close()
+        return
+    from .viewer import make_plotter
+    scene, trajectories = study.load_recorded(Path(output)/'native')
     if summary.get('mode') == 'static' and sample_index != 0:
         raise ValueError('a static field presentation has no physical sample evolution')
     if type(sample_index) is not int or not 0 <= sample_index < scene.samples:
