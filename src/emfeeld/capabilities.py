@@ -185,6 +185,7 @@ def get_capabilities() -> dict:
         'commands': {
             'magnetic_field': 'python -m emfeeld magnetic-field MODEL.json [--output NEW_REPORT.json]',
             'lorentz_motion': 'python -m emfeeld lorentz-motion MODEL.json [--output NEW_REPORT.json]',
+            'lorentz_view': 'python -m emfeeld.lorentz_view REPORT_OR_MODEL.json [--model MODEL.json] [--screenshot NEW.png]',
             'catalogue': 'python -m emfeeld capabilities',
             'save_catalogue': 'python -m emfeeld capabilities --output capabilities.json',
             'validate_packet': 'python -m emfeeld.observations PACKET.json --validate-only',
