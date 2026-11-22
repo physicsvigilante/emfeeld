@@ -339,19 +339,15 @@ def test_nonfinite_json_is_rejected_before_any_attempt(tmp_path):
     store,root=imported(tmp_path)
     before=files(store.path)
     p=addition(root)
-    for bad in ('NaN','Infinity','1e999'):
+    for bad in ('NaN','Infinity','1e999','1e-400'):
         data=json.dumps(p).replace('2e-06',bad,1)
         path=tmp_path/f'bad-{bad}.json';path.write_text(data)
-        if bad == '1e999':
-            # JSON exponent overflow decodes as a Python float infinity.
-            # It is rejected by the existing scene parser as a retained
-            # proposal attempt, not accepted as a new physical revision.
-            decision=store.revise(path)
-            assert decision['status']=='rejected'
-            assert len(list((store.path/'revisions').iterdir()))==1
-        else:
-            # Nonstandard JSON constants are rejected during strict decode.
-            with pytest.raises(ValueError):store.revise(path)
+        # Nonstandard JSON constants, float64 exponent overflow, and nonzero
+        # underflow-to-zero are all rejected during strict decode before any
+        # proposal attempt or physical revision is created.
+        with pytest.raises(ValueError):store.revise(path)
+        assert len(list((store.path/'revisions').iterdir()))==1
+        assert not list((store.path/'proposals').iterdir())
         _originals_unchanged(store.path,before)
 
 

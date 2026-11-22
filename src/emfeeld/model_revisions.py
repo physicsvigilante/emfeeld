@@ -13,6 +13,7 @@ import re
 from typing import Any
 from .output_safety import protect_saved_evidence, protect_revision_output
 
+from .numeric_tokens import finite_float
 from .observations import ID_PATTERN, packet_from_dict
 from .scene import scene_from_dict, source_keys, strict_keys
 
@@ -57,7 +58,12 @@ def decode(raw: bytes) -> Any:
         return d
     def nonfinite(text):
         raise ValueError(f'nonfinite JSON number: {text}')
-    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique, parse_constant=nonfinite)
+    return json.loads(
+        raw.decode('utf-8'),
+        object_pairs_hook=unique,
+        parse_float=finite_float,
+        parse_constant=nonfinite,
+    )
 
 
 def identifier(value: Any) -> str:

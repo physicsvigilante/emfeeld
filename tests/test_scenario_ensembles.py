@@ -283,8 +283,9 @@ def test_r2_malformed_nested_grammar_preflight_has_zero_side_effects(tmp_path,se
 
 
 @pytest.mark.parametrize('numeric_location',['observation','proposal'])
-def test_r2_json_numeric_exponent_overflow_must_fail_in_preflight(tmp_path,numeric_location):
-    import json
+@pytest.mark.parametrize('bad_token',['1e400','1e-400'])
+def test_r2_json_numeric_exponent_overflow_must_fail_in_preflight(tmp_path,numeric_location,bad_token):
+    import json, math
     store,root=imported(tmp_path)
     template,inv,analysis,view=_native_root(tmp_path,store,root)
     spec=_spec(root,template,inv,analysis,view)
@@ -297,8 +298,15 @@ def test_r2_json_numeric_exponent_overflow_must_fail_in_preflight(tmp_path,numer
     serialized=json.dumps(spec,separators=(',',':'))
     assert serialized.count(sentinel)==1
     request=tmp_path/'r2-overflow.json'
-    request.write_text(serialized.replace(sentinel,'1e400'))
-    assert decode(request.read_bytes())['members'][0]  # Python parses 1e400 as float(inf)
+    request.write_text(serialized.replace(sentinel,bad_token))
+    # Standard Python json.loads silently overflows 1e400 to inf and underflows
+    # 1e-400 to 0.0; strict decode and run_ensemble must both reject before writes.
+    std=json.loads(request.read_text())['members'][0]
+    val=(std['investigation']['observations'][0]['position_m'][0]
+         if numeric_location=='observation' else std['proposal']['changes'][0]['value'])
+    assert (math.isinf(val) if bad_token=='1e400' else val==0.0)
+    with pytest.raises(ValueError,match='finite|nonfinite|float64|numeric'):
+        decode(request.read_bytes())
     out=tmp_path/'overflow-output'
     with pytest.raises((ValueError,RevisionError),match='finite|nonfinite|float64|numeric'):
         run_ensemble(request,store_path=store.path,using=template,output=out)

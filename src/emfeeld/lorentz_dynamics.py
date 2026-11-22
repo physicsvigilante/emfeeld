@@ -54,6 +54,7 @@ ASSUMPTIONS = (
 
 _C_FRACTION = Fraction(c)
 _C2_FRACTION = _C_FRACTION * _C_FRACTION
+_MIN_RTOL = 100.0 * float(np.finfo(float).eps)
 _TIME_REQUIRED = ("duration_s", "samples")
 _TIME_OPTIONAL = ("rtol", "position_atol_m", "velocity_atol_m_s", "max_step_s")
 
@@ -171,6 +172,8 @@ def integrate_lorentz(
         raise ValueError("times must be at least two finite, strictly increasing values")
 
     rtol = scalar(rtol, "rtol", positive=True)
+    if rtol < _MIN_RTOL:
+        raise ValueError(f"rtol must be at least {_MIN_RTOL:.3e} (SciPy DOP853 float64 floor)")
     atol = [scalar(position_atol_m, "position_atol_m", positive=True)] * 3
     atol += [scalar(velocity_atol_m_s, "velocity_atol_m_s", positive=True)] * 3
     if max_step_s != np.inf:
@@ -266,6 +269,8 @@ def _parse_time(record):
     ]:
         if val <= 0:
             raise ValueError(f"{name} must be positive")
+    if rtol < _MIN_RTOL:
+        raise ValueError(f"rtol must be at least {_MIN_RTOL:.3e} (SciPy DOP853 float64 floor)")
     return dict(
         duration_s=duration_s,
         samples=samples,
