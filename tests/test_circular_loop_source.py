@@ -348,6 +348,33 @@ def test_far_field_higher_order_dipole_null_and_two_loop_cancellation():
     assert rep_zero["status"] == "ok"
     assert rep_zero["probes"][0]["total_B_T"] == [0.0, 0.0, 0.0]
 
+    # Round 3 P2 #1: Moderate cancellation (ratio ~2.5e-12) must still refine to full float64 accuracy.
+    rep_partial = evaluate_magnetic(json.dumps({
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {"id": "a", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1.0, "current_A": 1.0},
+            {"id": "b", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1.0, "current_A": -0.999999999995},
+        ],
+        "probes": [{"id": "origin", "position_m": [0.0, 0.0, 0.0]}],
+    }).encode("utf-8"))
+    assert rep_partial["status"] == "ok"
+    assert math.isclose(rep_partial["probes"][0]["total_B_T"][2], 3.141592913111541765e-18, rel_tol=1e-13)
+
+    # Round 3 P2 #2: An unrelated zero-current wire must not invalidate an exact-zero loop total.
+    rep_zero_wire = evaluate_magnetic(json.dumps({
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {"id": "a", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1.0, "current_A": 1.0},
+            {"id": "b", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1.0, "current_A": -1.0},
+            {"id": "inactive_wire", "type": "infinite_straight_wire", "origin_m": [5, 0, 0], "axis_direction": [0, 1, 0], "current_A": 0.0},
+        ],
+        "probes": [{"id": "origin", "position_m": [0.0, 0.0, 0.0]}],
+    }).encode("utf-8"))
+    assert rep_zero_wire["status"] == "ok"
+    assert rep_zero_wire["probes"][0]["total_B_T"] == [0.0, 0.0, 0.0]
+
 
 def test_resolved_filament_gap_translation_invariance():
     # P2 #2: Translating both loop and probe by (0, 100000, 0) preserves the resolved x-gap (5e-10 m).
