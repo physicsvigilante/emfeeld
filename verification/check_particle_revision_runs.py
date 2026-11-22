@@ -10,15 +10,19 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _strict_io import protect_report_output, read_strict_json, write_report_json
 from check_structural_runs import field_potential, rk4
 
 
 def digest(raw):return hashlib.sha256(raw).hexdigest()
 
 
-def read(path):return json.loads(Path(path).read_bytes())
+def read(path):return read_strict_json(path)
 
 
 def _inventory(run):
@@ -154,8 +158,8 @@ if __name__=='__main__':
     parser.add_argument('output',type=Path)
     parser.add_argument('--report',required=True,type=Path)
     args=parser.parse_args()
+    protect_report_output(args.report)
     data=check(args.output)
-    with args.report.open('x',encoding='utf-8') as fd:
-        json.dump(data,fd,indent=2);fd.write('\n')
+    write_report_json(args.report, data)
     print(json.dumps({'status':data['status'],'static_checks':data['total_static_checks'],
                       'checked_trajectories':data['total_saved_trajectories']}))

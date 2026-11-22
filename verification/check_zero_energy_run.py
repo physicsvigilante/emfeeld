@@ -7,20 +7,28 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 import numpy as np
 from scipy.constants import epsilon_0
 from scipy.integrate import quad
 from scipy.optimize import brentq
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _strict_io import exact_json_equal, protect_report_output, read_strict_json, write_report_json
+
 
 def check(folder):
     folder=Path(folder)
-    scene=json.loads((folder/'source.json').read_text())
-    assert scene['kind']=='electric' and scene['duration_s']==.45 and scene['samples']==451
-    assert scene['sources']==[
+    scene=read_strict_json(folder/'source.json')
+    assert (scene['kind']=='electric'
+            and exact_json_equal(scene['duration_s'], .45)
+            and exact_json_equal(scene['samples'], 451))
+    assert exact_json_equal(scene['sources'], [
         dict(type='solid_sphere',charge_C=2e-9,center_m=[-1.,0.,0.],radius_m=.25),
-        dict(type='solid_sphere',charge_C=-2e-9,center_m=[1.,0.,0.],radius_m=.25)]
-    assert scene['particles']==[dict(mass_kg=1e-11,charge_C=1e-12,position_m=[0.,0.,0.],velocity_m_s=[0.,0.,0.])]
+        dict(type='solid_sphere',charge_C=-2e-9,center_m=[1.,0.,0.],radius_m=.25)])
+    assert exact_json_equal(scene['particles'], [
+        dict(mass_kg=1e-11,charge_C=1e-12,position_m=[0.,0.,0.],velocity_m_s=[0.,0.,0.])])
     k=1/(4*np.pi*epsilon_0); charge=2e-9; q=1e-12; m=1e-11
     # With a=1 m and initial x=0: v^2 = 4 k q Q x / [m (1-x^2)].
     # y=s^2 regularizes the integrable square-root singularity in dt/dx at rest.
@@ -38,10 +46,10 @@ def check(folder):
     np.testing.assert_allclose(kinetic,.5*m*speed**2,atol=2e-22,rtol=2e-10)
     np.testing.assert_allclose(potential,u,atol=2e-22,rtol=2e-10)
     assert np.max(x)<.75  # No source intersection; formulas stay exterior.
-    native=json.loads((folder/'run/native/result.json').read_text())
+    native=read_strict_json(folder/'run/native/result.json')
     results={row['id']:row for row in native['results']}
     np.testing.assert_allclose(results['E_origin']['value'],[2*k*charge,0,0],rtol=2e-14,atol=0)
-    assert results['V_origin']['value']==0 and all(row['status']=='ok' for row in results.values())
+    assert exact_json_equal(results['V_origin']['value'], 0) and all(row['status']=='ok' for row in results.values())
     return dict(passed=True,samples_checked=len(t),reference='Regularized energy/time quadrature; same-author, no engine import',
         max_position_difference_m=float(np.max(np.abs(r[:,0]-x))),
         max_velocity_difference_m_s=float(np.max(np.abs(v[:,0]-speed))),
@@ -51,6 +59,6 @@ def check(folder):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('folder');p.add_argument('--output',required=True)
-    a=p.parse_args(); result=check(a.folder)
-    with Path(a.output).open('x',encoding='utf-8') as f:json.dump(result,f,indent=2,allow_nan=False);f.write('\n')
+    a=p.parse_args(); protect_report_output(a.output); result=check(a.folder)
+    write_report_json(a.output, result)
     print(json.dumps(result,indent=2))

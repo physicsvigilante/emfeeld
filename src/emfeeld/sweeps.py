@@ -234,22 +234,85 @@ def _captured_path(root: Path, value: str) -> Path:
 
 
 def inspect_sweep(output):
-    """Verify the captured sweep and all complete native runs without executing physics."""
+    """Verify the captured sweep, member summaries, and comparisons without executing physics."""
     output = Path(output)
     saved = decode((output/'integrity.json').read_bytes())
     if saved.get('files') != _inventory(output):
         raise RevisionError('sweep_integrity', 'sweep artifact changed or has missing/extra files')
     report = decode((output/'summary.json').read_bytes())
     raw = (output/'inputs/sweep.json').read_bytes()
-    if decode(raw)['parent'] != report['parent']:
-        raise RevisionError('sweep_integrity', 'sweep input differs from captured parent')
+    spec = decode(raw)
+    for key in ('id', 'parent', 'target_id', 'property', 'expected_value'):
+        if spec.get(key) != report.get(key):
+            raise RevisionError('sweep_integrity', f'sweep summary {key} disagrees with captured sweep input')
+    inv = decode((output/'inputs/investigation.json').read_bytes())
+    requested_ids = [obs['id'] for obs in inv['observations']]
     # Failed/rejected native baselines have sealed evidence too. Inspect them
     # without claiming their calculations succeeded.
-    model_runs.inspect_run(output/'baseline', expected_reference=report['parent'])
-    for member in report['members']:
-        if member.get('run_path'):
-            model_runs.inspect_run(_captured_path(output, member['run_path']),
-                                   expected_reference=member['reference'])
+    _, _, base_summary, _ = model_runs.inspect_run(output/'baseline', expected_reference=report['parent'])
+    if (report.get('baseline', {}).get('status') != base_summary['status']
+            or report.get('baseline', {}).get('reference') != report['parent']):
+        raise RevisionError('sweep_integrity', 'sweep baseline summary disagrees with inspected baseline run')
+    members = report.get('members')
+    if not isinstance(members, list) or len(members) != len(spec['values']):
+        raise RevisionError('sweep_integrity', 'sweep member count disagrees with captured values')
+    admitted = ('variant_minus_baseline', 'separate_event_states_not_equal_times')
+    for i, (expected_value, member) in enumerate(zip(spec['values'], members), start=1):
+        ident = _member_id(spec['id'], i)
+        if (member.get('index') != i or member.get('value') != expected_value
+                or member.get('revision_id') != ident):
+            raise RevisionError('sweep_integrity', f'member {i} identity or value disagrees with sweep spec')
+        if not base_summary['execution_complete']:
+            if (member.get('decision') != 'not_attempted' or member.get('status') != 'not_run'
+                    or member.get('reference') is not None):
+                raise RevisionError('sweep_integrity', f'member {i} status disagrees with incomplete baseline')
+            continue
+        member_dir = output / f'member-{i:02d}'
+        proposal_raw = (member_dir / 'proposal.json').read_bytes()
+        proposal = decode(proposal_raw)
+        decision = decode((member_dir / 'decision.json').read_bytes())
+        if (member.get('proposal_sha256') != sha256(proposal_raw)
+                or proposal.get('value') != expected_value
+                or member.get('decision') != decision.get('status')
+                or member.get('reference') != decision.get('reference')):
+            raise RevisionError('sweep_integrity', f'member {i} proposal/decision disagrees with retained files')
+        if decision['status'] != 'accepted':
+            if member.get('status') != 'rejected':
+                raise RevisionError('sweep_integrity', f'rejected member {i} has inconsistent summary status')
+            continue
+        if not member.get('run_path'):
+            raise RevisionError('sweep_integrity', f'accepted member {i} is missing run_path')
+        child_dir = _captured_path(output, member['run_path'])
+        _, _, child_summary, _ = model_runs.inspect_run(child_dir, expected_reference=decision['reference'])
+        if (member.get('request_statuses') != child_summary.get('request_statuses', {})
+                or member.get('unfulfilled_requests') != child_summary.get('unfulfilled_requests', {})):
+            raise RevisionError('sweep_integrity', f'member {i} request statuses disagree with inspected run')
+        if child_summary['execution_complete']:
+            if not member.get('comparison_path'):
+                raise RevisionError('sweep_integrity', f'complete member {i} is missing comparison_path')
+            saved_cmp = decode(_captured_path(output, member['comparison_path']).read_bytes())
+            expected_cmp = model_runs.compare_runs(output/'baseline', child_dir)
+            if saved_cmp != expected_cmp:
+                raise RevisionError('sweep_integrity', f'member {i} saved comparison disagrees with inspected runs')
+            measurements = expected_cmp['measurements']
+            expected_status = (
+                'partial'
+                if ([m.get('id') for m in measurements] != requested_ids
+                    or any(m.get('comparison') not in admitted for m in measurements))
+                else 'complete'
+            )
+            if member.get('status') != expected_status:
+                raise RevisionError('sweep_integrity', f'member {i} status disagrees with reconstructed comparison')
+        else:
+            if member.get('status') != 'partial':
+                raise RevisionError('sweep_integrity', f'incomplete member {i} must have partial status')
+    expected_overall = (
+        'complete'
+        if base_summary['execution_complete'] and all(m['status'] == 'complete' for m in members)
+        else 'partial'
+    )
+    if report.get('status') != expected_overall:
+        raise RevisionError('sweep_integrity', 'sweep overall status disagrees with reconstructed members')
     return report
 
 
