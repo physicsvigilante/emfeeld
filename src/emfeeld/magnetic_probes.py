@@ -404,6 +404,43 @@ def _force_observation(ident, probe, charge, velocity, electric=None):
     return dict(row, **_force_result([x + y for x, y in zip(e, m)]))
 
 
+def validate_source(record: dict, *, context: str = "source"):
+    """Validate and construct one static magnetic source without an id key."""
+    if not isinstance(record, dict):
+        raise ValueError(f"{context} must be an object")
+    kind = record.get("type")
+    if not isinstance(kind, str) or kind not in SOURCE_TYPES:
+        raise ValueError(f"unsupported magnetic source type for {context}")
+    factory, params = SOURCE_TYPES[kind]
+    _keys(record, ("type", *params), context)
+    return factory(**{k: record[k] for k in params})
+
+
+def validate_model(model: dict):
+    """Validate a model_version 1 static_magnetic_field dict without evaluating probes."""
+    if not isinstance(model, dict):
+        raise ValueError("static_magnetic_field model must be a JSON object")
+    version = model.get("model_version")
+    if type(version) is not int or version != 1:
+        raise ValueError("unsupported static_magnetic_field model_version")
+    _keys(model, ("model_version", "kind", "sources", "probes"), "field model")
+    if model["kind"] != "static_magnetic_field":
+        raise ValueError("expected kind static_magnetic_field")
+    sources = []
+    for ident, record in _records(model, "sources"):
+        kind = record.get("type")
+        if not isinstance(kind, str) or kind not in SOURCE_TYPES:
+            raise ValueError(f"unsupported magnetic source type for {ident}")
+        factory, params = SOURCE_TYPES[kind]
+        _keys(record, ("id", "type", *params), ident)
+        sources.append((ident, factory(**{k: record[k] for k in params})))
+    probes = []
+    for ident, record in _records(model, "probes"):
+        _keys(record, ("id", "position_m"), ident)
+        probes.append((ident, _vec(record["position_m"], "position_m", 1e5)))
+    return sources, probes
+
+
 def evaluate(raw: bytes):
     """Validate the complete authored model before evaluating any probe."""
     model = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_pairs,

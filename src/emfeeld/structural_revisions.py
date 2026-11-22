@@ -8,9 +8,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 
-from .model_revisions import (DEFAULTS, INTENTS, RevisionError, _origin, decode,
-    encode, exact_keys, identifier, validate_snapshot)
-from .scene import source_from_dict, source_keys
+from .model_revisions import (INTENTS, RevisionError, _origin, decode,
+    encode, exact_keys, identifier, validate_and_expand_source, validate_snapshot)
 
 
 @contextmanager
@@ -100,15 +99,7 @@ def _candidate(parent, proposal, reference, known):
         if target in known:
             raise RevisionError('identity_conflict',
                 'source ID was already used in this model store, including removed entities and siblings')
-        props = deepcopy(proposal['source'])
-        source_from_dict(parent['kind'], props)  # inherited units/domain/geometry rules
-        provenance = {key: deepcopy(origin) for key in props}
-        for key in source_keys(parent['kind'], props['type'])[1]:
-            if key not in props:
-                props[key] = deepcopy(DEFAULTS[key])
-                provenance[key] = {'origin': 'source_convention',
-                    'reason': 'Expanded existing scene-v1 parser default, not a source given',
-                    'evidence': f'scene-v1 default for source.{key}'}
+        props, provenance = validate_and_expand_source(parent['kind'], proposal['source'], origin)
         result['entities'][target] = {'role': 'source', 'properties': props, 'provenance': provenance}
         result['source_order'].append(target)
     else:

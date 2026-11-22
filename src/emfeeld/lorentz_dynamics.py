@@ -281,14 +281,8 @@ def _parse_time(record):
     )
 
 
-def evaluate(raw: bytes) -> dict:
-    """Validate a Lorentz-motion JSON packet and integrate all named test particles."""
-    model = json.loads(
-        raw.decode("utf-8"),
-        object_pairs_hook=_no_duplicate_pairs,
-        parse_float=_float_token,
-        parse_constant=_float_token,
-    )
+def validate_model(model: dict):
+    """Validate a lorentz_motion dict without running any ODE integration."""
     if not isinstance(model, dict):
         raise ValueError("lorentz_motion model must be a JSON object")
     version = model.get("model_version")
@@ -353,6 +347,18 @@ def evaluate(raw: bytes) -> dict:
         particles.append((ident, Particle(mass_kg, position_m, velocity_m_s, charge_C)))
 
     time_cfg = _parse_time(model["time"])
+    return magnetic_sources, electric_model, particles, time_cfg
+
+
+def evaluate(raw: bytes) -> dict:
+    """Validate a Lorentz-motion JSON packet and integrate all named test particles."""
+    model = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_no_duplicate_pairs,
+        parse_float=_float_token,
+        parse_constant=_float_token,
+    )
+    magnetic_sources, electric_model, particles, time_cfg = validate_model(model)
     times = np.linspace(0.0, time_cfg["duration_s"], time_cfg["samples"])
 
     rows = []

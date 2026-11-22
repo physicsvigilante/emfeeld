@@ -15,7 +15,7 @@ from .output_safety import protect_saved_evidence, protect_revision_output
 
 from .numeric_tokens import finite_float
 from .observations import ID_PATTERN, packet_from_dict
-from .scene import scene_from_dict, source_keys, strict_keys
+from .scene import scene_from_dict, source_from_dict, source_keys, strict_keys
 
 ORIGINS = ('supplied_fact', 'source_convention', 'adopted_assumption',
            'unit_conversion', 'computed_result', 'illustrative_choice', 'unknown')
@@ -26,11 +26,17 @@ DEFAULTS = {'center_m': [0, 0, 0], 'origin_m': [0, 0, 0],
             'normal': [0, 0, 1], 'direction': [0, 0, 1]}
 STRENGTHS = ('charge_C', 'mass_kg', 'charge_per_m_C_m', 'mass_per_m_kg_m',
              'charge_per_m2_C_m2', 'mass_per_m2_kg_m2')
+MAGNETIC_SOURCE_TYPES = frozenset((
+    'uniform_magnetic_field', 'infinite_straight_wire',
+    'finite_straight_wire_segment', 'circular_current_loop',
+))
+LORENTZ_ELECTRIC_SOURCE_TYPES = frozenset(('point', 'solid_sphere', 'line', 'uniform'))
 PROPERTY_UNITS = {'charge_C':'C', 'mass_kg':'kg', 'radius_m':'m', 'center_m':'m',
                   'origin_m':'m', 'position_m':'m', 'velocity_m_s':'m/s',
                   'direction':'1', 'normal':'1', 'reference_radius_m':'m',
                   'field_N_C':'N/C', 'field_m_s2':'m/s^2', 'charge_per_m_C_m':'C/m',
-                  'mass_per_m_kg_m':'kg/m', 'charge_per_m2_C_m2':'C/m^2', 'mass_per_m2_kg_m2':'kg/m^2'}
+                  'mass_per_m_kg_m':'kg/m', 'charge_per_m2_C_m2':'C/m^2', 'mass_per_m2_kg_m2':'kg/m^2',
+                  'current_A':'A', 'B_T':'T', 'axis_direction':'1', 'start_m':'m', 'end_m':'m'}
 
 
 class RevisionError(ValueError):
@@ -116,6 +122,149 @@ def scene_data(revision: dict, *, duration_s=1., samples=2,
             'duration_s': duration_s, 'samples': samples, 'bounds_m': list(bounds_m)}
 
 
+def magnetic_packet_data(revision: dict, probes: list[dict]) -> dict:
+    """Lower a static_magnetic_field snapshot to a model_version 1 packet."""
+    entities = revision['entities']
+    return {
+        'model_version': 1,
+        'kind': 'static_magnetic_field',
+        'sources': [{'id': k, **deepcopy(entities[k]['properties'])} for k in revision['source_order']],
+        'probes': deepcopy(probes),
+    }
+
+
+def lorentz_packet_data(revision: dict, time_spec: dict) -> dict:
+    """Lower a lorentz_motion snapshot to a model_version 1 packet."""
+    entities = revision['entities']
+    magnetic_sources = []
+    electric_sources = []
+    for k in revision['source_order']:
+        props = deepcopy(entities[k]['properties'])
+        stype = props.get('type')
+        if stype in MAGNETIC_SOURCE_TYPES:
+            magnetic_sources.append({'id': k, **props})
+        elif stype in LORENTZ_ELECTRIC_SOURCE_TYPES:
+            electric_sources.append({'id': k, **props})
+        else:
+            raise ValueError(f'unsupported source type for lorentz_motion: {stype}')
+    particles = [{'id': k, **deepcopy(entities[k]['properties'])} for k in revision['particle_order']]
+    return {
+        'model_version': 1,
+        'kind': 'lorentz_motion',
+        'magnetic_sources': magnetic_sources,
+        'electric_sources': electric_sources,
+        'particles': particles,
+        'time': deepcopy(time_spec),
+    }
+
+
+def allowed_property_edits(kind: str, role: str, source_type: str | None = None) -> dict[str, set[str]]:
+    """Admitted single-property edit categories for a role/type/domain (no gauge shifts)."""
+    allowed = {'component_property': set(), 'initial_condition': set(), 'external_input': set()}
+    if kind in ('electric', 'gravity'):
+        if role == 'source':
+            allowed['component_property'] = set(STRENGTHS) | {'radius_m', 'center_m', 'direction', 'normal'}
+            allowed['external_input'] = {'field_N_C' if kind == 'electric' else 'field_m_s2'}
+        else:
+            allowed['component_property'] = {'mass_kg'} | ({'charge_C'} if kind == 'electric' else set())
+            allowed['initial_condition'] = {'position_m', 'velocity_m_s'}
+    elif kind == 'static_magnetic_field':
+        if role == 'source':
+            props = {'current_A', 'radius_m', 'center_m', 'axis_direction', 'start_m', 'end_m', 'normal'}
+            if source_type == 'infinite_straight_wire':
+                props.add('origin_m')
+            allowed['component_property'] = props
+            allowed['external_input'] = {'B_T'}
+    elif kind == 'lorentz_motion':
+        if role == 'source':
+            if source_type in MAGNETIC_SOURCE_TYPES:
+                props = {'current_A', 'radius_m', 'center_m', 'axis_direction', 'start_m', 'end_m', 'normal'}
+                if source_type == 'infinite_straight_wire':
+                    props.add('origin_m')
+                allowed['component_property'] = props
+                allowed['external_input'] = {'B_T'}
+            else:
+                # Electric sources inside lorentz_motion keep the no-gauge-shift rule (no origin_m).
+                allowed['component_property'] = set(STRENGTHS) | {'radius_m', 'center_m', 'direction', 'normal'}
+                allowed['external_input'] = {'field_N_C'}
+        else:
+            allowed['component_property'] = {'mass_kg', 'charge_C'}
+            allowed['initial_condition'] = {'position_m', 'velocity_m_s'}
+    return allowed
+
+
+def validate_and_expand_source(kind: str, raw_props: dict, origin: dict) -> tuple[dict, dict]:
+    """Validate a source dict for `kind` and expand explicit defaults as source_convention."""
+    props = deepcopy(raw_props)
+    if kind in ('electric', 'gravity'):
+        source_from_dict(kind, props)
+        provenance = {key: deepcopy(origin) for key in props}
+        for key in source_keys(kind, props['type'])[1]:
+            if key not in props:
+                props[key] = deepcopy(DEFAULTS[key])
+                provenance[key] = {
+                    'origin': 'source_convention',
+                    'reason': 'Expanded existing scene-v1 parser default, not a source given',
+                    'evidence': f'scene-v1 default for source.{key}',
+                }
+        return props, provenance
+    if kind == 'static_magnetic_field':
+        from .magnetic_probes import validate_source
+        validate_source(props)
+        return props, {key: deepcopy(origin) for key in props}
+    if kind == 'lorentz_motion':
+        if not isinstance(props, dict) or not isinstance(props.get('type'), str):
+            raise ValueError('source must be an object with a string type')
+        stype = props['type']
+        if stype in MAGNETIC_SOURCE_TYPES:
+            from .magnetic_probes import validate_source
+            validate_source(props)
+            return props, {key: deepcopy(origin) for key in props}
+        if stype in LORENTZ_ELECTRIC_SOURCE_TYPES:
+            from .fields import Superposition
+            src = source_from_dict('electric', props)
+            if not Superposition([src]).trajectory_safe:
+                raise ValueError('shell/plane electric trajectory crossings are not yet qualified')
+            provenance = {key: deepcopy(origin) for key in props}
+            for key in source_keys('electric', stype)[1]:
+                if key not in props:
+                    props[key] = deepcopy(DEFAULTS[key])
+                    provenance[key] = {
+                        'origin': 'source_convention',
+                        'reason': 'Expanded existing scene-v1 parser default, not a source given',
+                        'evidence': f'scene-v1 default for source.{key}',
+                    }
+            return props, provenance
+        raise ValueError(f'unsupported source type for lorentz_motion: {stype}')
+    raise ValueError(f'unsupported model kind: {kind}')
+
+
+def validate_and_expand_particle(kind: str, raw_props: dict, origin: dict) -> tuple[dict, dict]:
+    """Validate a test-particle dict for `kind` and expand explicit defaults."""
+    if kind == 'static_magnetic_field':
+        raise RevisionError('unsupported_change', 'static_magnetic_field models do not contain test particles')
+    props = deepcopy(raw_props)
+    required = ('mass_kg', 'position_m', 'velocity_m_s')
+    if kind in ('electric', 'lorentz_motion'):
+        exact_keys(props, (*required, 'charge_C'))
+        return props, {key: deepcopy(origin) for key in props}
+    if kind == 'gravity':
+        exact_keys(props, required, ('charge_C',))
+        if 'charge_C' in props and props['charge_C'] != 0:
+            raise RevisionError('unsupported_physics',
+                'charge on a gravitational test body is ignored, not electric/gravity coupling')
+        provenance = {key: deepcopy(origin) for key in props}
+        if 'charge_C' not in props:
+            props['charge_C'] = 0.
+            provenance['charge_C'] = {
+                'origin': 'source_convention',
+                'reason': 'Expanded existing gravity test-particle default; no electric coupling',
+                'evidence': 'scene-v1 Particle.charge_C default 0',
+            }
+        return props, provenance
+    raise ValueError(f'unsupported model kind: {kind}')
+
+
 def validate_snapshot(revision: dict) -> None:
     exact_keys(revision, ('model_format', 'model_id', 'revision_id', 'parent', 'title',
                          'kind', 'time_origin_s', 'entities', 'source_order', 'particle_order',
@@ -179,8 +328,20 @@ def validate_snapshot(revision: dict) -> None:
     for stale in revision['stale_dependencies']:
         exact_keys(stale, ('target_id', 'property'))
         property_value(revision, stale['target_id'], stale['property'])
-    # Existing numerical schema is authoritative; no field is evaluated here.
-    scene_from_dict(scene_data(revision))
+    # Existing numerical schema is authoritative; no field is evaluated or integrated here.
+    kind = revision['kind']
+    if kind in ('electric', 'gravity'):
+        scene_from_dict(scene_data(revision))
+    elif kind == 'static_magnetic_field':
+        if revision['particle_order']:
+            raise ValueError('static_magnetic_field models cannot contain test particles')
+        from .magnetic_probes import validate_model as validate_magnetic_model
+        validate_magnetic_model(magnetic_packet_data(revision, [{'id': 'probe0', 'position_m': [0.0, 0.0, 0.0]}]))
+    elif kind == 'lorentz_motion':
+        from .lorentz_dynamics import validate_model as validate_lorentz_model
+        validate_lorentz_model(lorentz_packet_data(revision, {'duration_s': 1.0, 'samples': 2}))
+    else:
+        raise ValueError(f'unsupported model kind: {kind}')
 
 
 def _validate_computation(revision, target, prop, record, *, current):
@@ -247,13 +408,9 @@ def derive(parent: dict, proposal: dict, reference: dict) -> dict:
     row = parent['entities'][target]; role = row['role']
     if role != proposal['expected_role']:
         raise RevisionError('wrong_role', 'physical entity role does not match the proposed edit')
-    allowed = {'component_property': set(), 'initial_condition': set(), 'external_input': set()}
-    if role == 'source':
-        allowed['component_property'] = set(STRENGTHS) | {'radius_m', 'center_m', 'direction', 'normal'}
-        allowed['external_input'] = {'field_N_C' if parent['kind'] == 'electric' else 'field_m_s2'}
-    else:
-        allowed['component_property'] = {'mass_kg'} | ({'charge_C'} if parent['kind'] == 'electric' else set())
-        allowed['initial_condition'] = {'position_m', 'velocity_m_s'}
+    allowed = allowed_property_edits(
+        parent['kind'], role, row['properties'].get('type') if role == 'source' else None
+    )
     if (not isinstance(prop, str) or proposal['category'] not in allowed
             or prop not in allowed[proposal['category']] or prop not in row['properties']):
         raise RevisionError('unsupported_change', 'property/category is not qualified for this role/type/domain')
@@ -348,34 +505,87 @@ class ModelStore:
         if spec['source_sha256'] != sha256(raw):
             raise RevisionError('stale_import', 'ID assignment does not match the original source bytes')
         original = decode(raw)
-        if 'observation_schema_version' in original:
-            packet_from_dict(original); scene = original['scene']
-        else:
-            scene_from_dict(original); scene = original
-        entities = {}
         default_origin = _origin(spec['default_origin'])
         if default_origin['origin'] in ('unknown', 'computed_result'):
             raise ValueError('default input origin must be explicit; computed/unknown values need targeted records')
-        for role, rows in (('source', scene['sources']), ('particle', scene.get('particles', []))):
-            ids = spec[role + '_ids']
-            if not isinstance(ids, list) or len(ids) != len(rows):
-                raise ValueError('explicit ID assignment must cover every original entity')
-            for i, (key, props) in enumerate(zip(ids, rows)):
+        entities = {}
+        if isinstance(original, dict) and original.get('kind') == 'static_magnetic_field':
+            from .magnetic_probes import validate_model as validate_magnetic_model
+            validate_magnetic_model(original)
+            expected_source_ids = [s['id'] for s in original['sources']]
+            if spec['source_ids'] != expected_source_ids or spec['particle_ids'] != []:
+                raise ValueError('static_magnetic_field import must match exact source IDs and have empty particle_ids')
+            title = spec['model_id']
+            kind = 'static_magnetic_field'
+            for i, row in enumerate(original['sources']):
+                key = row['id']
                 identifier(key)
                 if key in entities:
                     raise RevisionError('duplicate_identity', 'duplicate ID across physical entities')
-                props = deepcopy(props); prov = {p: {**deepcopy(default_origin),
-                    'evidence': f"{default_origin['evidence']}; original sha256={sha256(raw)}; {role}s[{i}].{p}"} for p in props}
-                defaults = ({k: DEFAULTS[k] for k in source_keys(scene['kind'], props['type'])[1]}
-                            if role == 'source' else {'charge_C': 0.})
-                for k, value in defaults.items():
-                    if k not in props:
-                        props[k] = deepcopy(value)
-                        prov[k] = {'origin': 'source_convention', 'reason': 'Expanded explicit legacy parser default, not a source given',
-                                   'evidence': f'scene-v1 default for {role}.{k}'}
-                entities[key] = {'role': role, 'properties': props, 'provenance': prov}
+                props = {k: deepcopy(v) for k, v in row.items() if k != 'id'}
+                prov = {p: {**deepcopy(default_origin),
+                    'evidence': f"{default_origin['evidence']}; original sha256={sha256(raw)}; sources[{i}].{p}"} for p in props}
+                entities[key] = {'role': 'source', 'properties': props, 'provenance': prov}
+        elif isinstance(original, dict) and original.get('kind') == 'lorentz_motion':
+            from .lorentz_dynamics import validate_model as validate_lorentz_model
+            validate_lorentz_model(original)
+            expected_source_ids = ([s['id'] for s in original['magnetic_sources']]
+                                   + [s['id'] for s in original['electric_sources']])
+            expected_particle_ids = [p['id'] for p in original['particles']]
+            if spec['source_ids'] != expected_source_ids or spec['particle_ids'] != expected_particle_ids:
+                raise ValueError('lorentz_motion import must match exact magnetic/electric source IDs and particle IDs')
+            title = spec['model_id']
+            kind = 'lorentz_motion'
+            for group_name, rows in (('magnetic_sources', original['magnetic_sources']),
+                                     ('electric_sources', original['electric_sources'])):
+                for i, row in enumerate(rows):
+                    key = row['id']
+                    identifier(key)
+                    if key in entities:
+                        raise RevisionError('duplicate_identity', 'duplicate ID across physical entities')
+                    raw_props = {k: deepcopy(v) for k, v in row.items() if k != 'id'}
+                    origin_with_ev = {**deepcopy(default_origin),
+                        'evidence': f"{default_origin['evidence']}; original sha256={sha256(raw)}; {group_name}[{i}]"}
+                    props, prov = validate_and_expand_source('lorentz_motion', raw_props, origin_with_ev)
+                    for p in raw_props:
+                        prov[p]['evidence'] = f"{default_origin['evidence']}; original sha256={sha256(raw)}; {group_name}[{i}].{p}"
+                    entities[key] = {'role': 'source', 'properties': props, 'provenance': prov}
+            for i, row in enumerate(original['particles']):
+                key = row['id']
+                identifier(key)
+                if key in entities:
+                    raise RevisionError('duplicate_identity', 'duplicate ID across physical entities')
+                props = {k: deepcopy(v) for k, v in row.items() if k != 'id'}
+                prov = {p: {**deepcopy(default_origin),
+                    'evidence': f"{default_origin['evidence']}; original sha256={sha256(raw)}; particles[{i}].{p}"} for p in props}
+                entities[key] = {'role': 'particle', 'properties': props, 'provenance': prov}
+        else:
+            if 'observation_schema_version' in original:
+                packet_from_dict(original); scene = original['scene']
+            else:
+                scene_from_dict(original); scene = original
+            title = scene['title']
+            kind = scene['kind']
+            for role, rows in (('source', scene['sources']), ('particle', scene.get('particles', []))):
+                ids = spec[role + '_ids']
+                if not isinstance(ids, list) or len(ids) != len(rows):
+                    raise ValueError('explicit ID assignment must cover every original entity')
+                for i, (key, props) in enumerate(zip(ids, rows)):
+                    identifier(key)
+                    if key in entities:
+                        raise RevisionError('duplicate_identity', 'duplicate ID across physical entities')
+                    props = deepcopy(props); prov = {p: {**deepcopy(default_origin),
+                        'evidence': f"{default_origin['evidence']}; original sha256={sha256(raw)}; {role}s[{i}].{p}"} for p in props}
+                    defaults = ({k: DEFAULTS[k] for k in source_keys(scene['kind'], props['type'])[1]}
+                                if role == 'source' else {'charge_C': 0.})
+                    for k, value in defaults.items():
+                        if k not in props:
+                            props[k] = deepcopy(value)
+                            prov[k] = {'origin': 'source_convention', 'reason': 'Expanded explicit legacy parser default, not a source given',
+                                       'evidence': f'scene-v1 default for {role}.{k}'}
+                    entities[key] = {'role': role, 'properties': props, 'provenance': prov}
         revision = {'model_format': 1, 'model_id': spec['model_id'], 'revision_id': spec['revision_id'],
-                    'parent': None, 'title': scene['title'], 'kind': scene['kind'], 'time_origin_s': 0.,
+                    'parent': None, 'title': title, 'kind': kind, 'time_origin_s': 0.,
                     'entities': entities, 'source_order': list(spec['source_ids']), 'particle_order': list(spec['particle_ids']),
                     'interpretation': deepcopy(spec['interpretation']), 'operation': None, 'stale_dependencies': []}
         for item in spec.get('computed_inputs', []):
