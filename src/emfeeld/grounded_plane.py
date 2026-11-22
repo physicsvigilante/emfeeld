@@ -78,7 +78,20 @@ def _exact_sqrt_ratio(r_new: Fraction, r_base: Fraction) -> Fraction | None:
     return Fraction(sn, sd)
 
 
-def _reduce_sqrt_classes(terms: list[tuple[Fraction, Fraction]]) -> list[tuple[Fraction, Fraction]]:
+_MAX_EXACT_PAIRWISE_CLASSES = 256
+
+
+def _group_equal_radicals(terms: list[tuple[Fraction, Fraction]]) -> list[tuple[Fraction, Fraction]]:
+    """O(M) hash-table merge of terms sharing the exact same rational radicand R."""
+    buckets: dict[Fraction, Fraction] = {}
+    for coeff, rad_sq in terms:
+        if coeff == 0:
+            continue
+        buckets[rad_sq] = buckets.get(rad_sq, Fraction(0)) + coeff
+    return [(rad_sq, total_c) for rad_sq, total_c in buckets.items() if total_c != 0]
+
+
+def _reduce_sqrt_classes(grouped: list[tuple[Fraction, Fraction]]) -> list[tuple[Fraction, Fraction]]:
     """Combine exact rational-square equivalence classes for sum_i c_i / sqrt(R_i).
 
     By Besicovitch's theorem on linear independence of square roots of rationals,
@@ -86,7 +99,7 @@ def _reduce_sqrt_classes(terms: list[tuple[Fraction, Fraction]]) -> list[tuple[F
     sums to exact Fraction(0).
     """
     classes: list[list[Fraction]] = []  # [base_R, total_c]
-    for coeff, rad_sq in terms:
+    for rad_sq, coeff in grouped:
         if coeff == 0:
             continue
         matched = False
@@ -101,42 +114,67 @@ def _reduce_sqrt_classes(terms: list[tuple[Fraction, Fraction]]) -> list[tuple[F
     return [(base_r, total_c) for base_r, total_c in classes if total_c != 0]
 
 
+def _eval_grouped_at_prec(grouped: list[tuple[Fraction, Fraction]], prec: int) -> tuple[Fraction, Fraction]:
+    total = Fraction(0)
+    mag = Fraction(0)
+    with localcontext() as ctx:
+        ctx.prec = prec
+        for base_r, total_c in grouped:
+            t_dec = _frac_to_dec(total_c) / _frac_to_dec(base_r).sqrt()
+            ft = Fraction(t_dec)
+            total += ft
+            mag += abs(ft)
+    return total, mag
+
+
 def _sum_sqrt_terms_exact(
     term_lists: tuple[list[tuple[Fraction, Fraction]], ...],
     label: str,
 ) -> tuple[Fraction, ...]:
-    """Order-independent exact-class + adaptive-Decimal sum of c / sqrt(R) terms.
+    """Order-independent O(M) fast-path + exact radical-class fallback sum of c / sqrt(R).
 
-    Exact algebraic cancellation is proven via rational-square equivalence classes
-    before any Decimal rounding. Any non-empty reduced sum is strictly nonzero,
-    so a rounded zero is never accepted; precision escalates through
-    `_ADAPTIVE_PRECS` until >= `_GUARD_DIGITS` significant digits are resolved,
-    otherwise raises ValueError.
+    1. O(M) hash-table merge cancels identical rational radicands immediately.
+    2. O(M) 64-digit Decimal evaluation resolves ordinary well-conditioned nonzero
+       sums without any pairwise radical scan.
+    3. Only unresolved or apparently-zero aggregates invoke exact rational-square
+       equivalence-class reduction (bounded by `_MAX_EXACT_PAIRWISE_CLASSES`) and
+       adaptive precision escalation through `_ADAPTIVE_PRECS`. A rounded zero is
+       never accepted for an unreduced or strictly nonzero aggregate.
     """
-    reduced_lists = [_reduce_sqrt_classes(terms) for terms in term_lists]
-    results: list[Fraction | None] = [Fraction(0) if not red else None for red in reduced_lists]
+    grouped_lists = [_group_equal_radicals(terms) for terms in term_lists]
+    results: list[Fraction | None] = [Fraction(0) if not grp else None for grp in grouped_lists]
     if all(r is not None for r in results):
         return tuple(results)  # type: ignore[arg-type]
 
-    for prec in _ADAPTIVE_PRECS:
-        scale_factor = 10 ** (prec - _GUARD_DIGITS)
-        with localcontext() as ctx:
-            ctx.prec = prec
-            for idx, red in enumerate(reduced_lists):
-                if results[idx] is not None:
-                    continue
-                total = Fraction(0)
-                mag = Fraction(0)
-                for base_r, total_c in red:
-                    t_dec = _frac_to_dec(total_c) / _frac_to_dec(base_r).sqrt()
-                    ft = Fraction(t_dec)
-                    total += ft
-                    mag += abs(ft)
-                if total != 0 and abs(total) * scale_factor >= mag:
-                    results[idx] = total
-        if all(r is not None for r in results):
-            return tuple(results)  # type: ignore[arg-type]
-    raise ValueError(f"unresolved cancellation in {label}")
+    # Fast O(M) nonzero path at 64 digits.
+    scale_64 = 10 ** (_ADAPTIVE_PRECS[0] - _GUARD_DIGITS)
+    for idx, grp in enumerate(grouped_lists):
+        if results[idx] is not None:
+            continue
+        total, mag = _eval_grouped_at_prec(grp, _ADAPTIVE_PRECS[0])
+        if total != 0 and abs(total) * scale_64 >= mag:
+            results[idx] = total
+    if all(r is not None for r in results):
+        return tuple(results)  # type: ignore[arg-type]
+
+    # Slow path only for aggregates that cancelled or remained unresolved at 64 digits.
+    for idx, grp in enumerate(grouped_lists):
+        if results[idx] is not None:
+            continue
+        work = grp
+        if len(work) <= _MAX_EXACT_PAIRWISE_CLASSES:
+            work = _reduce_sqrt_classes(work)
+            if not work:
+                results[idx] = Fraction(0)
+                continue
+        for prec in _ADAPTIVE_PRECS[1:]:
+            total, mag = _eval_grouped_at_prec(work, prec)
+            if total != 0 and abs(total) * (10 ** (prec - _GUARD_DIGITS)) >= mag:
+                results[idx] = total
+                break
+        if results[idx] is None:
+            raise ValueError(f"unresolved cancellation in {label}")
+    return tuple(results)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)

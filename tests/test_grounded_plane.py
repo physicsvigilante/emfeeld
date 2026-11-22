@@ -403,3 +403,32 @@ def test_four_charge_geometric_near_cancellation_beyond_160_digits():
     assert probe["E_N_C"][2] != 0.0 and probe["V_V"] != 0.0 and surf["sigma_C_per_m2"] != 0.0
     # Exact symmetry in x and y still proves exact zero without false error
     assert probe["E_N_C"][0] == 0.0 and probe["E_N_C"][1] == 0.0
+
+
+def test_moderate_60_charge_composition_avoids_quartic_slowdown():
+    """Regression for PR #78 Round 3 P2: 60 generic charges complete quickly in O(N^2), not O(N^4)."""
+    import random
+    import time
+
+    rng = random.Random(345)
+    model = {
+        "model_version": 1,
+        "kind": "grounded_conducting_plane",
+        "plane": {"origin_m": [0, 0, 0], "normal": [0, 0, 1]},
+        "free_charges": [
+            {
+                "id": f"q_{i}",
+                "position_m": [rng.uniform(-3.0, 3.0), rng.uniform(-3.0, 3.0), rng.uniform(0.5, 3.0)],
+                "charge_C": 1e-9,
+            }
+            for i in range(60)
+        ],
+        "surface_probes": [{"id": "s", "position_m": [0, 0, 0]}],
+    }
+    t0 = time.perf_counter()
+    rep = run(model)
+    elapsed = time.perf_counter() - t0
+    assert rep["status"] == "ok"
+    assert rep["system_interaction_energy"]["status"] == "ok"
+    assert rep["surface_probes"][0]["status"] == "ok"
+    assert elapsed < 3.0
