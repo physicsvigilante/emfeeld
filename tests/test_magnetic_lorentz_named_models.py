@@ -854,6 +854,180 @@ def test_lorentz_structural_gauge_shift_marks_energy_comparisons_incompatible(tm
     assert abs(by_id["kin"]["difference"]) < 1e-12
     for energy_id in ("pot", "tot"):
         assert by_id[energy_id]["comparison"] == "incompatible_potential_gauge"
+        assert by_id[energy_id]["potential_gauge_compatible"] is False
+        assert "difference" not in by_id[energy_id]
+
+    # P3 combination 1: gauge mismatch + different_sample_times preserves different_sample_times.
+    ana_diff_t = _write(
+        tmp_path / "ana_gauge_long.json",
+        {**json.loads(ana.read_text(encoding="utf-8")), "id": "ana-g-long", "duration_s": 1.0},
+    )
+    run_1_long = tmp_path / "run-g1-long"
+    assert model_runs.execute(store.path, ref_1, inv, ana_diff_t, pres, run_1_long, run_id="r-g1-long")["status"] == "complete"
+    cmp_dt = {row["id"]: row for row in model_runs.compare_runs(run_0, run_1_long)["measurements"]}
+    assert cmp_dt["pot"]["comparison"] == "different_sample_times"
+    assert cmp_dt["pot"]["potential_gauge_compatible"] is False
+    assert cmp_dt["tot"]["comparison"] == "different_sample_times"
+    assert cmp_dt["tot"]["potential_gauge_compatible"] is False
+
+    # P3 combination 2: gauge mismatch + failed trajectory preserves not_available.
+    p_fail = _write(
+        tmp_path / "p_fail_wire.json",
+        {
+            "proposal_version": 2,
+            "proposal_id": "prop-add-sing-wire",
+            "parent": d_shift["reference"],
+            "revision_id": "e-shift-sing-wire",
+            "category": "structural_change",
+            "operation": "add_source",
+            "target_id": "w_sing",
+            "expected_role": "source",
+            "scenario_intent": "teacher_hypothesis",
+            "provenance": _origin("Wire through initial particle position"),
+            "source": {
+                "type": "infinite_straight_wire",
+                "origin_m": [0.0, 0.0, 0.0],
+                "axis_direction": [0.0, 0.0, 1.0],
+                "current_A": 1.0,
+            },
+        },
+    )
+    d_fail = store.revise(p_fail)
+    assert d_fail["status"] == "accepted"
+    ref_fail = _write(tmp_path / "ref_fail.json", d_fail["reference"])
+    run_fail = tmp_path / "run-g1-fail"
+    assert model_runs.execute(store.path, ref_fail, inv, ana, pres, run_fail, run_id="r-g1-fail")["status"] == "partial"
+    cmp_fail = {row["id"]: row for row in model_runs.compare_runs(run_0, run_fail)["measurements"]}
+    assert cmp_fail["pot"]["comparison"] == "not_available"
+    assert cmp_fail["pot"]["variant_status"] == "domain_error"
+    assert cmp_fail["pot"]["potential_gauge_compatible"] is False
+
+
+def test_lorentz_two_source_origin_swap_blocks_spurious_energy_delta(tmp_path):
+    # Exact R2 Round 2 P2 witness: two electric uniform sources e1 (E=[1,0,0], origin=[0,0,0])
+    # and e2 (E=[2,0,0], origin=[1,0,0]); 4-member atomic swap keeps total E=[3,0,0] and the
+    # set of origins {(0,0,0), (1,0,0)} unchanged while shifting V by -1 J.
+    doc = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {"id": "b_uni", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 1.0]}
+        ],
+        "electric_sources": [
+            {"id": "e1", "type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]},
+            {"id": "e2", "type": "uniform", "field_N_C": [2.0, 0.0, 0.0], "origin_m": [1.0, 0.0, 0.0]},
+        ],
+        "particles": [
+            {
+                "id": "ion",
+                "mass_kg": 1.0,
+                "charge_C": 1.0,
+                "position_m": [0.0, 0.0, 0.0],
+                "velocity_m_s": [1.0, 0.0, 0.0],
+            }
+        ],
+        "time": {"duration_s": 0.2, "samples": 5},
+    }
+    store, root = _import_lorentz(tmp_path, doc=doc)
+    ent = store.read(root)[0]["entities"]
+    p_swap = _write(
+        tmp_path / "p_swap.json",
+        {
+            "proposal_version": 3,
+            "proposal_id": "prop-swap-origins",
+            "parent": root,
+            "revision_id": "origins-swapped",
+            "category": "atomic_change",
+            "scenario_intent": "teacher_hypothesis",
+            "changes": [
+                {
+                    "operation": "remove_source",
+                    "category": "structural_change",
+                    "target_id": "e1",
+                    "expected_role": "source",
+                    "expected_source": ent["e1"]["properties"],
+                    "provenance": _origin("Remove e1"),
+                },
+                {
+                    "operation": "remove_source",
+                    "category": "structural_change",
+                    "target_id": "e2",
+                    "expected_role": "source",
+                    "expected_source": ent["e2"]["properties"],
+                    "provenance": _origin("Remove e2"),
+                },
+                {
+                    "operation": "add_source",
+                    "category": "structural_change",
+                    "target_id": "e1_new",
+                    "expected_role": "source",
+                    "source": {"type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [1.0, 0.0, 0.0]},
+                    "provenance": _origin("Add e1_new at origin [1,0,0]"),
+                },
+                {
+                    "operation": "add_source",
+                    "category": "structural_change",
+                    "target_id": "e2_new",
+                    "expected_role": "source",
+                    "source": {"type": "uniform", "field_N_C": [2.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]},
+                    "provenance": _origin("Add e2_new at origin [0,0,0]"),
+                },
+            ],
+        },
+    )
+    d_swap = store.revise(p_swap)
+    assert d_swap["status"] == "accepted"
+
+    inv = _write(
+        tmp_path / "inv_swap.json",
+        {
+            "investigation_version": 1,
+            "id": "swap-obs",
+            "model_id": "lor-model",
+            "observations": [
+                {"id": "pos", "type": "trajectory_sample", "particle_id": "ion", "quantity": "position", "sample_index": 4},
+                {"id": "vel", "type": "trajectory_sample", "particle_id": "ion", "quantity": "velocity", "sample_index": 4},
+                {"id": "spd", "type": "trajectory_sample", "particle_id": "ion", "quantity": "speed", "sample_index": 4},
+                {"id": "kin", "type": "trajectory_sample", "particle_id": "ion", "quantity": "kinetic_energy", "sample_index": 4},
+                {"id": "pot", "type": "trajectory_sample", "particle_id": "ion", "quantity": "potential_energy", "sample_index": 4},
+                {"id": "tot", "type": "trajectory_sample", "particle_id": "ion", "quantity": "total_energy", "sample_index": 4},
+            ],
+        },
+    )
+    ana = _write(
+        tmp_path / "ana_swap.json",
+        {
+            "analysis_version": 1,
+            "id": "ana-swap",
+            "mode": "trajectory",
+            "duration_s": 0.2,
+            "samples": 5,
+            "checks": {
+                "position_atol_m": 1e-10,
+                "velocity_atol_m_s": 1e-10,
+                "rtol": 1e-11,
+                "max_normalized_energy_drift": 1e-8,
+            },
+        },
+    )
+    pres = _write(tmp_path / "pres_swap.json", {"presentation_version": 1, "id": "v", "bounds_m": [-2, 2, -2, 2, -2, 2]})
+    ref_0 = _write(tmp_path / "ref_s0.json", root)
+    ref_1 = _write(tmp_path / "ref_s1.json", d_swap["reference"])
+    run_0 = tmp_path / "run-s0"
+    run_1 = tmp_path / "run-s1"
+    assert model_runs.execute(store.path, ref_0, inv, ana, pres, run_0, run_id="r-s0")["status"] == "complete"
+    assert model_runs.execute(store.path, ref_1, inv, ana, pres, run_1, run_id="r-s1")["status"] == "complete"
+
+    by_id = {row["id"]: row for row in model_runs.compare_runs(run_0, run_1)["measurements"]}
+    for invar in ("pos", "vel"):
+        assert by_id[invar]["comparison"] == "variant_minus_baseline"
+        assert all(abs(x) < 1e-12 for x in by_id[invar]["difference"])
+    for scalar_invar in ("spd", "kin"):
+        assert by_id[scalar_invar]["comparison"] == "variant_minus_baseline"
+        assert abs(by_id[scalar_invar]["difference"]) < 1e-12
+    for energy_id in ("pot", "tot"):
+        assert by_id[energy_id]["comparison"] == "incompatible_potential_gauge"
+        assert by_id[energy_id]["potential_gauge_compatible"] is False
         assert "difference" not in by_id[energy_id]
 
 

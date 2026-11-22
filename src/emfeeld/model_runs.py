@@ -43,18 +43,17 @@ def _magnetic_observation_rows(report: dict) -> dict:
     return {'results': rows}
 
 
-def _lorentz_electric_gauge_signature(revision: dict) -> tuple[frozenset, frozenset]:
-    """Potential-reference parameters of electric uniform/line sources in a lorentz_motion snapshot."""
-    uniform_origins = set()
-    line_refs = set()
+def _lorentz_electric_gauge_signature(revision: dict) -> dict[str, tuple]:
+    """Source-ID-keyed potential-reference parameters for electric uniform/line sources."""
+    sig: dict[str, tuple] = {}
     for sid in revision['source_order']:
         props = revision['entities'][sid]['properties']
         stype = props.get('type')
         if stype == 'uniform':
-            uniform_origins.add(tuple(float(x) for x in props['origin_m']))
+            sig[sid] = ('uniform', tuple(float(x) for x in props['origin_m']))
         elif stype == 'line':
-            line_refs.add(float(props['reference_radius_m']))
-    return frozenset(uniform_origins), frozenset(line_refs)
+            sig[sid] = ('line', float(props['reference_radius_m']))
+    return sig
 
 
 def _extract_lorentz_observations(report: dict, investigation: dict) -> list[dict]:
@@ -459,10 +458,12 @@ def compare_runs(left, right):
             qty_by_id = {req['id']: req['quantity'] for req in ai['observations']}
             for row in measurements:
                 if qty_by_id.get(row['id']) in ('potential_energy', 'total_energy'):
-                    row['comparison'] = 'incompatible_potential_gauge'
-                    row['reason'] = 'electric potential reference (uniform origin_m or line reference_radius_m) differs between scenarios'
-                    for key in ('difference', 'baseline', 'variant', 'time_s', 'unit'):
-                        row.pop(key, None)
+                    row['potential_gauge_compatible'] = False
+                    if row.get('comparison') == 'variant_minus_baseline':
+                        row['comparison'] = 'incompatible_potential_gauge'
+                        row['reason'] = 'electric potential reference (uniform origin_m or line reference_radius_m) differs between scenarios'
+                        for key in ('difference', 'baseline', 'variant', 'time_s', 'unit'):
+                            row.pop(key, None)
     else:
         measurements = study._comparisons(av or {}, bv or {})
     return {'left_run': a['run_id'], 'right_run': b['run_id'],
