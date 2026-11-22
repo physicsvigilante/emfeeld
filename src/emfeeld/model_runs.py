@@ -43,6 +43,20 @@ def _magnetic_observation_rows(report: dict) -> dict:
     return {'results': rows}
 
 
+def _lorentz_electric_gauge_signature(revision: dict) -> tuple[frozenset, frozenset]:
+    """Potential-reference parameters of electric uniform/line sources in a lorentz_motion snapshot."""
+    uniform_origins = set()
+    line_refs = set()
+    for sid in revision['source_order']:
+        props = revision['entities'][sid]['properties']
+        stype = props.get('type')
+        if stype == 'uniform':
+            uniform_origins.add(tuple(float(x) for x in props['origin_m']))
+        elif stype == 'line':
+            line_refs.add(float(props['reference_radius_m']))
+    return frozenset(uniform_origins), frozenset(line_refs)
+
+
 def _extract_lorentz_observations(report: dict, investigation: dict) -> list[dict]:
     """Extract named trajectory_sample observations from a saved lorentz_motion report (no re-solve)."""
     by_id = {row['id']: row for row in report.get('trajectories', [])}
@@ -237,7 +251,11 @@ def lower(revision, investigation, analysis, presentation):
         packet = lorentz_packet_data(revision, time_spec)
         from .lorentz_dynamics import validate_model as validate_lorentz_model
         validate_lorentz_model(packet)
-        return packet, {'sources': source_map, 'particles': particle_map,
+        magnetic_map = {s['id']: i for i, s in enumerate(packet['magnetic_sources'])}
+        electric_map = {s['id']: i for i, s in enumerate(packet['electric_sources'])}
+        return packet, {'sources': {'magnetic_sources': magnetic_map, 'electric_sources': electric_map},
+                        'revision_source_order': source_map,
+                        'particles': particle_map,
                         'world_coordinate_probes': True, 'physical_time_origin_s': 0.,
                         'plan': 'rebuild_existing_source_assembly; fresh requested calculations',
                         'analysis_mode': mode, 'cached_cross_revision_results': False}
@@ -437,6 +455,14 @@ def compare_runs(left, right):
         left_obs = decode((Path(left)/'native/observations.json').read_bytes()) if av is not None else {}
         right_obs = decode((Path(right)/'native/observations.json').read_bytes()) if bv is not None else {}
         measurements = study._comparisons(left_obs, right_obs)
+        if _lorentz_electric_gauge_signature(ar) != _lorentz_electric_gauge_signature(br):
+            qty_by_id = {req['id']: req['quantity'] for req in ai['observations']}
+            for row in measurements:
+                if qty_by_id.get(row['id']) in ('potential_energy', 'total_energy'):
+                    row['comparison'] = 'incompatible_potential_gauge'
+                    row['reason'] = 'electric potential reference (uniform origin_m or line reference_radius_m) differs between scenarios'
+                    for key in ('difference', 'baseline', 'variant', 'time_s', 'unit'):
+                        row.pop(key, None)
     else:
         measurements = study._comparisons(av or {}, bv or {})
     return {'left_run': a['run_id'], 'right_run': b['run_id'],
@@ -460,6 +486,19 @@ def present_run(output, *, presentation_path=None, sample_index=0, screenshot_di
             source_model_raw=(Path(output)/'native/packet.json').read_bytes(),
             source_mode=f'Model {revision["model_id"]} / {revision["revision_id"]} / {run["run_id"]} (recorded; no re-solve)',
             title=f'Model: {revision["model_id"]} | Revision: {revision["revision_id"]} | Run: {run["run_id"]}',
+        )
+        # Honor accepted framing bounds and explicit entity_order overrides without re-solving.
+        traj_order = pres_data.trajectories
+        src_order = pres_data.sources
+        if 'entity_order' in presentation:
+            rank = {key: i for i, key in enumerate(presentation['entity_order'])}
+            traj_order = tuple(sorted(traj_order, key=lambda t: rank.get(t.id, len(rank))))
+            src_order = tuple(sorted(src_order, key=lambda s: rank.get(s.id, len(rank))))
+        pres_data = replace(
+            pres_data,
+            bounds_m=tuple(float(x) for x in presentation['bounds_m']),
+            trajectories=traj_order,
+            sources=src_order,
         )
         if type(sample_index) is not int or not 0 <= sample_index < pres_data.samples:
             raise ValueError('sample index must select a recorded state')

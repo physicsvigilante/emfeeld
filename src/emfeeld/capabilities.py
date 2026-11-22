@@ -293,6 +293,7 @@ def get_capabilities() -> dict:
                 'python -m emfeeld model view SEALED_RUN [--sample-index N] [--output DIR]',
             ],
             'supported_kinds': ['electric', 'gravity', 'static_magnetic_field', 'lorentz_motion'],
+            'model_apply_proposals': 'bounded to proposal_version 1 and 2 across all supported kinds; use model revise + model run for proposal_version 3 atomic edits',
             'static_magnetic_field': {
                 'import_version': 1,
                 'analysis_modes': ['static'],

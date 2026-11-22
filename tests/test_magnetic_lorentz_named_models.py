@@ -760,9 +760,252 @@ def test_lorentz_named_model_recorded_present_run_never_resolves(tmp_path, monke
     assert meta["run_integrity_sha256"] == sha256((run_dir / "integrity.json").read_bytes())
 
 
+def test_lorentz_structural_gauge_shift_marks_energy_comparisons_incompatible(tmp_path):
+    # Exact R2 P2-1 witness: E=(1,0,0) N/C, q=1 C, uniform origin (0,0,0) vs (1,0,0)
+    # via atomic remove_source + add_source. Dynamics/position/kinetic energy are identical;
+    # gauge-dependent potential_energy and total_energy must NOT report a spurious +1 J delta.
+    doc = _lorentz_source_doc()
+    doc["electric_sources"][0]["field_N_C"] = [1.0, 0.0, 0.0]
+    store, root = _import_lorentz(tmp_path, doc=doc)
+    e_props = store.read(root)[0]["entities"]["e_uni"]["properties"]
+
+    p_shift = _write(
+        tmp_path / "p_shift.json",
+        {
+            "proposal_version": 3,
+            "proposal_id": "prop-gauge-replace",
+            "parent": root,
+            "revision_id": "e-origin-shifted",
+            "category": "atomic_change",
+            "scenario_intent": "teacher_hypothesis",
+            "changes": [
+                {
+                    "operation": "remove_source",
+                    "category": "structural_change",
+                    "target_id": "e_uni",
+                    "expected_role": "source",
+                    "expected_source": e_props,
+                    "provenance": _origin("Remove original uniform E"),
+                },
+                {
+                    "operation": "add_source",
+                    "category": "structural_change",
+                    "target_id": "e_shift",
+                    "expected_role": "source",
+                    "source": {"type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [1.0, 0.0, 0.0]},
+                    "provenance": _origin("Add origin-shifted uniform E"),
+                },
+            ],
+        },
+    )
+    d_shift = store.revise(p_shift)
+    assert d_shift["status"] == "accepted"
+
+    inv = _write(
+        tmp_path / "inv_gauge.json",
+        {
+            "investigation_version": 1,
+            "id": "gauge-obs",
+            "model_id": "lor-model",
+            "observations": [
+                {"id": "pos", "type": "trajectory_sample", "particle_id": "ion", "quantity": "position", "sample_index": 5},
+                {"id": "vel", "type": "trajectory_sample", "particle_id": "ion", "quantity": "velocity", "sample_index": 5},
+                {"id": "kin", "type": "trajectory_sample", "particle_id": "ion", "quantity": "kinetic_energy", "sample_index": 5},
+                {"id": "pot", "type": "trajectory_sample", "particle_id": "ion", "quantity": "potential_energy", "sample_index": 5},
+                {"id": "tot", "type": "trajectory_sample", "particle_id": "ion", "quantity": "total_energy", "sample_index": 5},
+            ],
+        },
+    )
+    ana = _write(
+        tmp_path / "ana_gauge.json",
+        {
+            "analysis_version": 1,
+            "id": "ana-g",
+            "mode": "trajectory",
+            "duration_s": 0.5,
+            "samples": 11,
+            "checks": {
+                "position_atol_m": 1e-10,
+                "velocity_atol_m_s": 1e-10,
+                "rtol": 1e-11,
+                "max_normalized_energy_drift": 1e-8,
+            },
+        },
+    )
+    pres = _write(tmp_path / "pres_g.json", {"presentation_version": 1, "id": "v", "bounds_m": [-2, 2, -2, 2, -2, 2]})
+    ref_0 = _write(tmp_path / "ref0.json", root)
+    ref_1 = _write(tmp_path / "ref1.json", d_shift["reference"])
+    run_0 = tmp_path / "run-g0"
+    run_1 = tmp_path / "run-g1"
+    assert model_runs.execute(store.path, ref_0, inv, ana, pres, run_0, run_id="r-g0")["status"] == "complete"
+    assert model_runs.execute(store.path, ref_1, inv, ana, pres, run_1, run_id="r-g1")["status"] == "complete"
+
+    # P2-2 contract verification: model apply remains bounded to V1/V2 proposals.
+    with pytest.raises(ValueError, match="proposal_version 1 or 2"):
+        model_cli.apply_revision(p_shift, store_path=store.path, using=run_0, output=tmp_path / "v3-apply-rej")
+
+    cmp = model_runs.compare_runs(run_0, run_1)
+    by_id = {row["id"]: row for row in cmp["measurements"]}
+    assert by_id["pos"]["comparison"] == "variant_minus_baseline"
+    assert all(abs(x) < 1e-12 for x in by_id["pos"]["difference"])
+    assert by_id["vel"]["comparison"] == "variant_minus_baseline"
+    assert all(abs(x) < 1e-12 for x in by_id["vel"]["difference"])
+    assert by_id["kin"]["comparison"] == "variant_minus_baseline"
+    assert abs(by_id["kin"]["difference"]) < 1e-12
+    for energy_id in ("pot", "tot"):
+        assert by_id[energy_id]["comparison"] == "incompatible_potential_gauge"
+        assert "difference" not in by_id[energy_id]
+
+
+def test_lorentz_mapping_receipt_is_group_qualified_after_magnetic_insertion(tmp_path):
+    # Exact R2 P2-3 witness: start with ['b_uni', 'e_uni'], V2 add_source('coil1') ->
+    # snapshot order ['b_uni', 'e_uni', 'coil1'] while native packet groups
+    # magnetic_sources=['b_uni', 'coil1'] and electric_sources=['e_uni'].
+    store, root = _import_lorentz(tmp_path)
+    p_coil = _write(
+        tmp_path / "p_coil.json",
+        {
+            "proposal_version": 2,
+            "proposal_id": "prop-add-coil1",
+            "parent": root,
+            "revision_id": "with-coil1",
+            "category": "structural_change",
+            "operation": "add_source",
+            "target_id": "coil1",
+            "expected_role": "source",
+            "scenario_intent": "teacher_hypothesis",
+            "provenance": _origin("Add coil"),
+            "source": {
+                "type": "circular_current_loop",
+                "center_m": [0.0, 0.0, 2.0],
+                "normal": [0.0, 0.0, 1.0],
+                "radius_m": 1.0,
+                "current_A": 5.0,
+            },
+        },
+    )
+    d = store.revise(p_coil)
+    assert d["status"] == "accepted"
+
+    inv = _write(
+        tmp_path / "inv_m.json",
+        {
+            "investigation_version": 1,
+            "id": "obs-m",
+            "model_id": "lor-model",
+            "observations": [
+                {"id": "pos_end", "type": "trajectory_sample", "particle_id": "ion", "quantity": "position", "sample_index": 5}
+            ],
+        },
+    )
+    ana = _write(
+        tmp_path / "ana_m.json",
+        {
+            "analysis_version": 1,
+            "id": "ana-m",
+            "mode": "trajectory",
+            "duration_s": 0.2,
+            "samples": 6,
+            "checks": {
+                "position_atol_m": 1e-10,
+                "velocity_atol_m_s": 1e-10,
+                "rtol": 1e-11,
+                "max_normalized_energy_drift": 1e-8,
+            },
+        },
+    )
+    pres = _write(tmp_path / "pres_m.json", {"presentation_version": 1, "id": "v", "bounds_m": [-3, 3, -3, 3, -3, 3]})
+    ref = _write(tmp_path / "ref_coil.json", d["reference"])
+    run_dir = tmp_path / "run-coil"
+    assert model_runs.execute(store.path, ref, inv, ana, pres, run_dir, run_id="r-coil")["status"] == "complete"
+    mapping = json.loads((run_dir / "mapping.json").read_text(encoding="utf-8"))
+    packet = json.loads((run_dir / "native/packet.json").read_text(encoding="utf-8"))
+    assert [s["id"] for s in packet["magnetic_sources"]] == ["b_uni", "coil1"]
+    assert [s["id"] for s in packet["electric_sources"]] == ["e_uni"]
+    assert mapping["sources"] == {
+        "magnetic_sources": {"b_uni": 0, "coil1": 1},
+        "electric_sources": {"e_uni": 0},
+    }
+    assert mapping["revision_source_order"] == {"b_uni": 0, "e_uni": 1, "coil1": 2}
+    model_runs.inspect_run(run_dir)
+
+
+def test_lorentz_present_run_honors_bounds_and_entity_order_overrides(tmp_path, monkeypatch):
+    pytest.importorskip("pyvista")
+    doc = _lorentz_source_doc()
+    doc["particles"].append({
+        "id": "ion2",
+        "mass_kg": 1.0,
+        "charge_C": -1.0,
+        "position_m": [0.0, 0.5, 0.0],
+        "velocity_m_s": [0.5, 0.0, 0.0],
+    })
+    store, root = _import_lorentz(tmp_path, doc=doc)
+    inv = _write(
+        tmp_path / "inv.json",
+        {
+            "investigation_version": 1,
+            "id": "obs",
+            "model_id": "lor-model",
+            "observations": [
+                {"id": "p1", "type": "trajectory_sample", "particle_id": "ion", "quantity": "position", "sample_index": 2}
+            ],
+        },
+    )
+    ana = _write(
+        tmp_path / "ana.json",
+        {
+            "analysis_version": 1,
+            "id": "ana",
+            "mode": "trajectory",
+            "duration_s": 0.2,
+            "samples": 5,
+            "checks": {
+                "position_atol_m": 1e-10,
+                "velocity_atol_m_s": 1e-10,
+                "rtol": 1e-11,
+                "max_normalized_energy_drift": 1e-8,
+            },
+        },
+    )
+    pres = _write(tmp_path / "pres.json", {"presentation_version": 1, "id": "v", "bounds_m": [-2, 2, -2, 2, -2, 2]})
+    ref = _write(tmp_path / "ref.json", root)
+    run_dir = tmp_path / "run-pres"
+    assert model_runs.execute(store.path, ref, inv, ana, pres, run_dir, run_id="r-pres")["status"] == "complete"
+
+    # Override bounds_m and reverse particle/source entity_order.
+    override_pres = _write(
+        tmp_path / "pres_override.json",
+        {
+            "presentation_version": 1,
+            "id": "v-override",
+            "bounds_m": [-5.0, 5.0, -4.0, 4.0, -3.0, 3.0],
+            "entity_order": ["ion2", "e_uni", "ion", "b_uni"],
+        },
+    )
+    import emfeeld.lorentz_view as lv
+    captured = {}
+    orig_render = lv.render_lorentz_pyvista
+
+    def _spy(pres_data, *args, **kwargs):
+        captured["bounds_m"] = pres_data.bounds_m
+        captured["traj_ids"] = [t.id for t in pres_data.trajectories]
+        captured["source_ids"] = [s.id for s in pres_data.sources]
+        return orig_render(pres_data, *args, **kwargs)
+
+    monkeypatch.setattr(lv, "render_lorentz_pyvista", _spy)
+    shot_dir = tmp_path / "shot-override"
+    model_runs.present_run(run_dir, presentation_path=override_pres, sample_index=2, screenshot_directory=shot_dir)
+    assert captured["bounds_m"] == (-5.0, 5.0, -4.0, 4.0, -3.0, 3.0)
+    assert captured["traj_ids"] == ["ion2", "ion"]
+    assert captured["source_ids"] == ["e_uni", "b_uni"]
+    assert (shot_dir / "frame.png").is_file() and (shot_dir / "frame.png").stat().st_size > 0
+
+
 def test_capabilities_lists_magnetic_and_lorentz_named_model_workflow():
     caps = get_capabilities()
     nm = caps["named_model_workflow"]
     assert nm["supported_kinds"] == ["electric", "gravity", "static_magnetic_field", "lorentz_motion"]
+    assert "proposal_version 1 and 2" in nm["model_apply_proposals"]
     assert nm["static_magnetic_field"]["recorded_preview"] is False
     assert nm["lorentz_motion"]["recorded_preview"] is True
