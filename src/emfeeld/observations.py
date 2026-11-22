@@ -26,6 +26,7 @@ import scipy
 from .output_safety import protect_saved_evidence
 
 from .fields import DomainError, Field, G, epsilon_0, check_kind
+from .numeric_tokens import finite_float
 from .scene import Scene, scene_from_dict, strict_keys
 from .trajectory_samples import QUANTITIES, SampleRequest, TrajectorySamples
 from .plane_events import PlaneRequest, PlaneEvents, DIRECTIONS
@@ -557,7 +558,12 @@ def load_packet(path: str | Path) -> dict:
         raise ValueError(f"nonfinite JSON token: {value}")
 
     with Path(path).open(encoding="utf-8") as handle:
-        return json.load(handle, object_pairs_hook=no_duplicates, parse_constant=no_constant)
+        return json.load(
+            handle,
+            object_pairs_hook=no_duplicates,
+            parse_float=finite_float,
+            parse_constant=no_constant,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

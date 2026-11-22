@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .fields import DomainError, UniformField
+from .numeric_tokens import finite_float
 
 _EPS = np.finfo(float).eps
 _KEYS = {"lesson_version", "lesson_type", "charge_C", "positive_position_m",
@@ -228,7 +229,14 @@ def parse_lesson(raw):
     def nonfinite(token):
         raise ValueError(f"nonfinite JSON token: {token}")
     try:
-        return from_dict(json.loads(raw, object_pairs_hook=pairs, parse_constant=nonfinite))
+        return from_dict(
+            json.loads(
+                raw,
+                object_pairs_hook=pairs,
+                parse_float=finite_float,
+                parse_constant=nonfinite,
+            )
+        )
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid dipole lesson JSON") from exc
 

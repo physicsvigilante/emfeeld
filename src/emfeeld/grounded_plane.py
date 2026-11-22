@@ -40,6 +40,7 @@ _SUBNORMAL_TOL_DEC = Decimal(8) * Decimal.from_float(math.ulp(1.0))
 _RES_DEC = Decimal(64) * Decimal.from_float(math.ulp(1.0))
 _ADAPTIVE_PRECS = (64, 160, 360, 720)
 _GUARD_DIGITS = 20
+_SURFACE_MEMBERSHIP_REL_TOL = Decimal("1e-9")
 
 ASSUMPTIONS = (
     "infinite ideal grounded conducting plane (V = 0) with prescribed static free point charges "
@@ -235,11 +236,32 @@ class GroundedPlane:
         return tuple(pi - factor * ni for pi, ni in zip(point_frac, n))
 
     def plane_tolerance_dec(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
+        """Conservative near-plane exclusion tolerance for general probes and free charges."""
         p_norm = math.hypot(*(float(x) for x in point_frac))
         o_norm = math.hypot(*self.origin_m)
         with localcontext() as ctx:
             ctx.prec = 64
             return _RES_DEC * (Decimal.from_float(p_norm) + Decimal.from_float(o_norm))
+
+    def plane_membership_tolerance_dec(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
+        """Stricter affirmative s = 0 membership tolerance for dedicated surface_probes.
+
+        Uses coordinate-wise first-order float64 roundoff propagated along the plane normal
+        so translations parallel to the plane do not widen the accepted surface band.
+        """
+        disp = tuple(pi - oi for pi, oi in zip(point_frac, self.origin_frac))
+        with localcontext() as ctx:
+            ctx.prec = 64
+            n_norm = _frac_to_dec(self.normal_sq_frac).sqrt()
+            n_unit = tuple(_frac_to_dec(nk) / n_norm for nk in self.normal_frac)
+            normal_ulp = Decimal(0)
+            for dk, pk, ok, nk, nu in zip(disp, point_frac, self.origin_m, self.normal, n_unit):
+                if nu != 0:
+                    ulp_sum = Decimal.from_float(math.ulp(float(pk))) + Decimal.from_float(math.ulp(ok))
+                    normal_ulp += abs(nu) * ulp_sum
+                if dk != 0:
+                    normal_ulp += (abs(_frac_to_dec(dk)) / n_norm) * Decimal.from_float(math.ulp(nk))
+            return Decimal(16) * normal_ulp
 
 
 @dataclass(frozen=True)
@@ -379,24 +401,34 @@ def _evaluate_surface_probe(
 ) -> dict:
     p_frac = tuple(Fraction(x) for x in position_m)
     s_dec = plane.signed_distance_dec(p_frac)
-    tol_plane = plane.plane_tolerance_dec(p_frac)
-    if abs(s_dec) > tol_plane:
+    tol_member = plane.plane_membership_tolerance_dec(p_frac)
+    if abs(s_dec) > tol_member:
         raise ValueError(
             f"surface_probe {ident} does not lie on the conducting plane (signed distance {float(s_dec):.3g} m)"
         )
 
     n_sq = plane.normal_sq_frac
     terms: list[tuple[Fraction, Fraction]] = []
-    for ch, _ in charges:
-        if ch.charge_C == 0.0:
-            continue
-        dot_i = plane.signed_dot_frac(ch.position_frac)
-        disp = tuple(pi - ri for pi, ri in zip(p_frac, ch.position_frac))
-        r2 = sum(c * c for c in disp)
-        # -q_i * d_i / r_i^3 = (-q_i * dot_i / r_i^2) / sqrt(n_sq * r_i^2)
-        terms.append((-Fraction(ch.charge_C) * dot_i / r2, n_sq * r2))
-
+    p_norm = math.hypot(*position_m)
     try:
+        for ch, _ in charges:
+            if ch.charge_C == 0.0:
+                continue
+            dot_i = plane.signed_dot_frac(ch.position_frac)
+            disp = tuple(pi - ri for pi, ri in zip(p_frac, ch.position_frac))
+            r2 = sum(c * c for c in disp)
+            q_norm = math.hypot(*ch.position_m)
+            with localcontext() as ctx:
+                ctx.prec = 64
+                tol_q = _RES_DEC * (Decimal.from_float(p_norm) + Decimal.from_float(q_norm))
+                rho_d = _frac_to_dec(r2).sqrt()
+                if rho_d <= tol_q:
+                    raise ZeroDivisionError("surface_probe_unresolved_near_free_charge")
+                if abs(s_dec) > _SURFACE_MEMBERSHIP_REL_TOL * rho_d:
+                    raise ValueError("surface_probe offset unresolved relative to nearby free charge")
+            # -q_i * d_i / r_i^3 = (-q_i * dot_i / r_i^2) / sqrt(n_sq * r_i^2)
+            terms.append((-Fraction(ch.charge_C) * dot_i / r2, n_sq * r2))
+
         (sigma_unscaled_f,) = _sum_sqrt_terms_exact((terms,), "sigma_C_per_m2")
         with localcontext() as ctx:
             ctx.prec = 64
@@ -407,6 +439,16 @@ def _evaluate_surface_probe(
             en_d = sigma_d / eps0_d
             sigma_out = _dec_to_float_checked(sigma_d, "sigma_C_per_m2")
             e_vac_out = [_dec_to_float_checked(en_d * nu, "E_vacuum_side_N_C") for nu in n_unit_d]
+    except ZeroDivisionError:
+        return dict(
+            probe_id=ident,
+            position_m=list(position_m),
+            V_surface_V=0.0,
+            sigma_C_per_m2=None,
+            E_vacuum_side_N_C=None,
+            status="domain_error",
+            reason="surface_probe_unresolved_near_free_charge",
+        )
     except (OverflowError, ValueError) as exc:
         return dict(
             probe_id=ident,

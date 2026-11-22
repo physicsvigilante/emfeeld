@@ -69,41 +69,109 @@ def _component_sum(values):
         return float(sum(map(Fraction.from_float, values)))
 
 
-def _canonical_loop_key(loop: CircularCurrentLoop) -> tuple:
-    """Exact algebraic equivalence key for coincident, collinear-normal circular loops."""
+def _exact_sqrt_ratio(r_new: Fraction, r_base: Fraction) -> Fraction | None:
+    """Return exact rational sqrt(r_new / r_base) iff r_new / r_base is a rational square."""
+    ratio = r_new / r_base
+    sn = math.isqrt(ratio.numerator)
+    if sn * sn != ratio.numerator:
+        return None
+    sd = math.isqrt(ratio.denominator)
+    if sd * sd != ratio.denominator:
+        return None
+    return Fraction(sn, sd)
+
+
+def _axial_pairs_cancel(pairs: list[tuple[Fraction, Fraction]]) -> bool:
+    """Return True iff sum_i c_i / sqrt(R_i) vanishes identically via exact rational-square classes."""
+    buckets: dict[Fraction, Fraction] = {}
+    for coeff, rad_sq in pairs:
+        if coeff == 0:
+            continue
+        buckets[rad_sq] = buckets.get(rad_sq, Fraction(0)) + coeff
+    grouped = [(r, c) for r, c in buckets.items() if c != 0]
+    if not grouped:
+        return True
+    if len(grouped) > 256:
+        return False
+    classes: list[list[Fraction]] = []
+    for rad_sq, coeff in grouped:
+        matched = False
+        for entry in classes:
+            scale = _exact_sqrt_ratio(rad_sq, entry[0])
+            if scale is not None:
+                entry[1] += coeff / scale
+                matched = True
+                break
+        if not matched:
+            classes.append([rad_sq, coeff])
+    return all(total_c == 0 for _, total_c in classes)
+
+
+def _loop_symmetry_terms(
+    loop: CircularCurrentLoop,
+    pt_exact: tuple[Fraction, Fraction, Fraction],
+    axis: int,
+) -> tuple[tuple[Fraction, Fraction, Fraction], tuple[Fraction, Fraction], Fraction]:
+    """Exact observation-point invariants (R^2, rho^2, z^2) and algebraic axial/radial coefficients.
+
+    For any loop L at observation point p:
+      B_{L, axis}(p) = (I * n_axis / sqrt(|n|^2)) * f_z(R^2, rho^2, z^2)
+                     + (I * sign(disp.n) * rho_axis / sqrt(rho^2)) * f_rho(R^2, rho^2, z^2)
+    Loops sharing the exact rational triple (R^2, rho^2, z^2) share identical f_z, f_rho and sqrt(rho^2).
+    """
     c_frac = tuple(Fraction(x) for x in loop.center_m)
-    r_frac = Fraction(loop.radius_m)
     n_frac = tuple(Fraction(x) for x in loop.normal)
-    # Normalize normal vector rationally by its first nonzero coordinate (preserving exact direction & sign).
-    for comp in n_frac:
-        if comp != 0:
-            sign = 1 if comp > 0 else -1
-            scale = abs(comp)
-            canon_n = tuple(x / scale for x in n_frac)
-            if sign < 0:
-                canon_n = tuple(-x for x in canon_n)
-            return (c_frac, r_frac, canon_n), sign
-    return (c_frac, r_frac, n_frac), 1
+    r_frac = Fraction(loop.radius_m)
+    i_frac = Fraction(loop.current_A)
+    n_sq = sum(x * x for x in n_frac)
+    disp = tuple(pi - ci for pi, ci in zip(pt_exact, c_frac))
+    dot_dn = sum(di * ni for di, ni in zip(disp, n_frac))
+    z_sq = (dot_dn * dot_dn) / n_sq
+    proj = dot_dn / n_sq
+    rho_vec = tuple(di - proj * ni for di, ni in zip(disp, n_frac))
+    rho_sq = sum(x * x for x in rho_vec)
+
+    inv_key = (r_frac * r_frac, rho_sq, z_sq)
+    axial_pair = (i_frac * n_frac[axis], n_sq)
+    if dot_dn == 0 or rho_sq == 0:
+        radial_coeff = Fraction(0)
+    else:
+        sgn_z = 1 if dot_dn > 0 else -1
+        radial_coeff = i_frac * sgn_z * rho_vec[axis]
+    return inv_key, axial_pair, radial_coeff
 
 
-def _algebraically_cancel_sources(active_pairs: list[tuple], axis: int) -> list[tuple]:
-    """Remove provably exact-zero source groups (coincident collinear loops and exact-zero uniforms)."""
-    loop_groups: dict[tuple, list[tuple[CircularCurrentLoop, float, int]]] = {}
+def _algebraically_cancel_sources(
+    active_pairs: list[tuple],
+    axis: int,
+    pt_exact: tuple[Fraction, Fraction, Fraction],
+) -> list[tuple]:
+    """Remove provably exact-zero source groups at pt_exact on `axis`.
+
+    Proves exact cancellation for:
+      - CircularCurrentLoop groups sharing exact rational invariants (R^2, rho^2, z^2)
+        whose axial and radial algebraic coefficients both sum to exact 0 (covering
+        coincident opposite loops, Helmholtz symmetry-plane radial cancellation,
+        anti-Helmholtz midpoint cancellation, and rotated mirror pairs).
+      - UniformMagneticField groups whose exact Fraction sum on `axis` is 0.
+    """
+    loop_groups: dict[tuple, list[tuple[CircularCurrentLoop, float, tuple[Fraction, Fraction], Fraction]]] = {}
     uniforms: list[tuple[UniformMagneticField, float]] = []
     others: list[tuple] = []
     for src, val in active_pairs:
         if isinstance(src, CircularCurrentLoop):
-            key, sign = _canonical_loop_key(src)
-            loop_groups.setdefault(key, []).append((src, val, sign))
+            inv_key, axial_pair, radial_coeff = _loop_symmetry_terms(src, pt_exact, axis)
+            loop_groups.setdefault(inv_key, []).append((src, val, axial_pair, radial_coeff))
         elif isinstance(src, UniformMagneticField):
             uniforms.append((src, val))
         else:
             others.append((src, val))
     remaining = list(others)
     for items in loop_groups.values():
-        net_i = sum((Fraction(src.current_A) * sign for src, _, sign in items), Fraction(0))
-        if net_i != 0:
-            remaining.extend((src, val) for src, val, _ in items)
+        net_radial = sum((rc for _, _, _, rc in items), Fraction(0))
+        if net_radial == 0 and _axial_pairs_cancel([ap for _, _, ap, _ in items]):
+            continue
+        remaining.extend((src, val) for src, val, _, _ in items)
     if uniforms:
         net_u = sum((Fraction.from_float(u.B_T[axis]) for u, _ in uniforms), Fraction(0))
         if net_u != 0:
@@ -113,6 +181,7 @@ def _algebraically_cancel_sources(active_pairs: list[tuple], axis: int) -> list[
 
 def _refine_cancelled_loop_total(sources, position, exact_position, float_totals, vectors):
     """Refine cancelled multi-source magnetic totals involving CircularCurrentLoop."""
+    pt_exact: tuple[Fraction, Fraction, Fraction] | None = None
     axes_to_refine: dict[int, list] = {}
     reconstructed_axes: dict[int, float] = {}
     for axis, (tot, comp) in enumerate(zip(float_totals, zip(*vectors))):
@@ -123,7 +192,13 @@ def _refine_cancelled_loop_total(sources, position, exact_position, float_totals
         mag_frac = sum((abs(Fraction.from_float(v)) for _, v in active_pairs), Fraction(0))
         if abs(Fraction.from_float(tot)) * 2 >= mag_frac:
             continue
-        reduced = _algebraically_cancel_sources(active_pairs, axis)
+        if pt_exact is None:
+            pt_exact = (
+                tuple(exact_position)
+                if exact_position is not None
+                else tuple(Fraction(float(x)) for x in position)
+            )
+        reduced = _algebraically_cancel_sources(active_pairs, axis, pt_exact)
         if not reduced:
             reconstructed_axes[axis] = 0.0
             continue
@@ -152,11 +227,7 @@ def _refine_cancelled_loop_total(sources, position, exact_position, float_totals
     if not axes_to_refine:
         return out
 
-    pt_exact = (
-        tuple(exact_position)
-        if exact_position is not None
-        else tuple(Fraction(float(x)) for x in position)
-    )
+    assert pt_exact is not None
     resolved: dict[int, float] = {}
     for prec in (128, 256, 512):
         pending = [ax for ax in axes_to_refine if ax not in resolved]
