@@ -1,0 +1,50 @@
+{
+  "model_version": 1,
+  "kind": "grounded_conducting_plane",
+  "plane": {
+    "origin_m": [0, 0, 0],
+    "normal": [0, 0, 1]
+  },
+  "free_charges": [
+    {
+      "id": "q_near",
+      "position_m": [0, 0, 1],
+      "charge_C": 2e-9
+    },
+    {
+      "id": "q_far",
+      "position_m": [0, 0, 2],
+      "charge_C": -1e-9
+    }
+  ],
+  "probes": [
+    {
+      "id": "mid_air",
+      "position_m": [1, 0, 1]
+    },
+    {
+      "id": "inside_metal",
+      "position_m": [0, 0, -1]
+    }
+  ],
+  "surface_probes": [
+    {
+      "id": "origin_foot",
+      "position_m": [0, 0, 0]
+    },
+    {
+      "id": "radial_r1",
+      "position_m": [1, 0, 0]
+    }
+  ],
+  "charge_force_observations": [
+    {
+      "id": "force_on_near",
+      "charge_id": "q_near"
+    },
+    {
+      "id": "force_on_far",
+      "charge_id": "q_far"
+    }
+  ]
+}
