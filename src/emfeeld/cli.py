@@ -83,9 +83,9 @@ def main(argv=None):
         return model_main(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__,
         epilog="Named models: python -m emfeeld model --help")
-    parser.add_argument("command", choices=("validate", "run", "view", "capabilities", "magnetic-field", "lorentz-motion", "grounded-plane", "conducting-sphere"))
+    parser.add_argument("command", choices=("validate", "run", "view", "capabilities", "magnetic-field", "lorentz-motion", "grounded-plane", "conducting-sphere", "conducting-cavity"))
     parser.add_argument("scene", type=Path, nargs="?")
-    parser.add_argument("--output", type=Path, help="NPZ for run, JSON for capabilities, magnetic-field, lorentz-motion, grounded-plane or conducting-sphere")
+    parser.add_argument("--output", type=Path, help="NPZ for run, JSON for capabilities, magnetic-field, lorentz-motion, grounded-plane, conducting-sphere or conducting-cavity")
     parser.add_argument("--screenshot", type=Path, help="view only: offscreen PNG instead of desktop window")
     args = parser.parse_args(argv)
     if args.command == "capabilities":
@@ -95,8 +95,8 @@ def main(argv=None):
         return capabilities_main(["--output", str(args.output)] if args.output is not None else [])
     if args.scene is None:
         parser.error("a scene or model file is required")
-    if args.output and args.command not in ("run", "magnetic-field", "lorentz-motion", "grounded-plane", "conducting-sphere"):
-        parser.error("--output requires run, magnetic-field, lorentz-motion, grounded-plane, conducting-sphere or capabilities")
+    if args.output and args.command not in ("run", "magnetic-field", "lorentz-motion", "grounded-plane", "conducting-sphere", "conducting-cavity"):
+        parser.error("--output requires run, magnetic-field, lorentz-motion, grounded-plane, conducting-sphere, conducting-cavity or capabilities")
     if args.screenshot and args.command != "view":
         parser.error("--screenshot is only valid with view")
     try:
@@ -107,7 +107,7 @@ def main(argv=None):
             args.screenshot = args.screenshot.with_suffix(".png")
         _protect_input(args.scene, args.output)
         _protect_input(args.scene, args.screenshot)
-        if args.command in ("magnetic-field", "lorentz-motion", "grounded-plane", "conducting-sphere"):
+        if args.command in ("magnetic-field", "lorentz-motion", "grounded-plane", "conducting-sphere", "conducting-cavity"):
             if args.command == "magnetic-field":
                 from .magnetic_probes import evaluate
                 label = "magnetic report"
@@ -117,9 +117,12 @@ def main(argv=None):
             elif args.command == "grounded-plane":
                 from .grounded_plane import evaluate
                 label = "grounded-plane report"
-            else:
+            elif args.command == "conducting-sphere":
                 from .conducting_sphere import evaluate
                 label = "conducting-sphere report"
+            else:
+                from .conducting_cavity import evaluate
+                label = "conducting-cavity report"
             if args.output and (args.output.exists() or args.output.is_symlink()):
                 raise FileExistsError(f"{label} requires a fresh output file")
             report = evaluate(args.scene.read_bytes())
