@@ -80,6 +80,8 @@ def _format_hud(presentation: LorentzPresentation, frame, status_text: str) -> s
             for s in presentation.sources
         ):
             cues.append("orange line = wire")
+        if any(s.domain == "magnetic" and s.kind == "circular_current_loop" for s in presentation.sources):
+            cues.append("orange ring = loop")
         if cues:
             lines.append("")
             lines.append("Schematic cues: " + "; ".join(cues))
@@ -178,6 +180,39 @@ def render_lorentz_pyvista(
                 arrow = pv.Arrow(
                     start=mid - 0.5 * arrow_scale * sign * axis,
                     direction=sign * axis,
+                    scale=arrow_scale,
+                )
+                plot.add_mesh(arrow, color="#d95f02", show_scalar_bar=False)
+        elif (
+            src.domain == "magnetic"
+            and src.kind == "circular_current_loop"
+            and src.origin_m is not None
+            and src.direction is not None
+            and src.radius_m is not None
+        ):
+            o = np.asarray(src.origin_m, dtype=float)
+            n = np.asarray(src.direction, dtype=float)
+            r = float(src.radius_m)
+            ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+            u = np.cross(n, ref)
+            u = u / np.linalg.norm(u)
+            v = np.cross(n, u)
+            angles = np.linspace(0.0, 2.0 * np.pi, 96, endpoint=False)
+            ring_pts = o + r * (np.outer(np.cos(angles), u) + np.outer(np.sin(angles), v))
+            plot.add_mesh(
+                pv.lines_from_points(ring_pts, close=True),
+                line_width=4,
+                color="#d95f02",
+                show_scalar_bar=False,
+                name=f"lorentz_loop_{src.id}",
+            )
+            if src.signed_strength and r > 0:
+                sign = 1.0 if src.signed_strength > 0 else -1.0
+                arrow_scale = min(0.18 * span, 0.5 * r)
+                tip_pt = o + r * u
+                arrow = pv.Arrow(
+                    start=tip_pt - 0.5 * arrow_scale * sign * v,
+                    direction=sign * v,
                     scale=arrow_scale,
                 )
                 plot.add_mesh(arrow, color="#d95f02", show_scalar_bar=False)

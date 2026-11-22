@@ -154,3 +154,36 @@ def test_real_pyvista_frames_distant_finite_segment_with_stationary_particle(tmp
         assert 20.0 <= focal[0] <= 30.0
     finally:
         plot.close()
+
+
+def test_real_pyvista_renders_and_frames_circular_current_loop(tmp_path):
+    helmholtz = json.loads((Path(__file__).resolve().parents[1] / "examples/magnetic/helmholtz_coils_field.json").read_bytes())
+    model = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": helmholtz["sources"],
+        "electric_sources": [],
+        "particles": [
+            {"id": "ion", "mass_kg": 1e-10, "charge_C": 1e-3, "position_m": [0.2, 0.0, -0.2], "velocity_m_s": [0.1, 0.2, 0.5]},
+        ],
+        "time": {"duration_s": 0.5, "samples": 11},
+    }
+    model_path = tmp_path / "helmholtz_lorentz.json"
+    model_path.write_text(json.dumps(model), encoding="utf-8")
+    pres = load_presentation_for_cli(model_path)
+    plot = render_lorentz_pyvista(pres, off_screen=True)
+    try:
+        plot.subplot(0, 0)
+        for sid in ("helmholtz_bottom", "helmholtz_top"):
+            actor = plot.renderer.actors.get(f"lorentz_loop_{sid}")
+            assert actor is not None
+            ab = actor.bounds
+            xmin, xmax, ymin, ymax, zmin, zmax = pres.bounds_m
+            assert xmin <= ab[0] and ab[1] <= xmax
+            assert ymin <= ab[2] and ab[3] <= ymax
+            assert zmin <= ab[4] and ab[5] <= zmax
+    finally:
+        plot.close()
+    shot = tmp_path / "helmholtz_lorentz.png"
+    assert main([str(model_path), "--screenshot", str(shot)]) == 0
+    assert shot.exists() and shot.stat().st_size > 1000

@@ -224,6 +224,26 @@ def _extract_sources(source_model: dict | None) -> tuple[SchematicSource, ...]:
                     signed_strength=current,
                 )
             )
+        elif kind == "circular_current_loop":
+            center = _req_vec3(rec, "center_m")
+            normal, n_len = _normalize(_req_vec3(rec, "normal"))
+            if normal is None or n_len == 0.0:
+                raise ValueError("circular_current_loop normal must be nonzero")
+            radius = _finite_number(rec.get("radius_m"), "radius_m")
+            if radius <= 0.0:
+                raise ValueError("circular_current_loop radius_m must be positive")
+            current = _finite_number(rec.get("current_A"), "current_A")
+            out.append(
+                SchematicSource(
+                    domain="magnetic",
+                    id=ident,
+                    kind=kind,
+                    origin_m=center,
+                    direction=normal,
+                    radius_m=radius,
+                    signed_strength=current,
+                )
+            )
         elif kind == "uniform_magnetic_field":
             direction, mag = _normalize(_req_vec3(rec, "B_T"))
             out.append(
@@ -274,6 +294,20 @@ def _source_framing_points(sources: tuple[SchematicSource, ...]) -> list[np.ndar
     for src in sources:
         if src.kind == "finite_straight_wire_segment" and src.origin_m is not None and src.end_m is not None:
             points.append(np.asarray([src.origin_m, src.end_m], dtype=float))
+        elif (
+            src.kind == "circular_current_loop"
+            and src.origin_m is not None
+            and src.direction is not None
+            and src.radius_m is not None
+        ):
+            o = np.asarray(src.origin_m, dtype=float)
+            n = np.asarray(src.direction, dtype=float)
+            ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+            u = np.cross(n, ref)
+            u = u / np.linalg.norm(u)
+            v = np.cross(n, u)
+            r = float(src.radius_m)
+            points.append(np.asarray([o + r * u, o - r * u, o + r * v, o - r * v], dtype=float))
         elif src.domain == "electric" and src.kind == "point" and src.origin_m is not None:
             points.append(np.asarray([src.origin_m], dtype=float))
         elif (
