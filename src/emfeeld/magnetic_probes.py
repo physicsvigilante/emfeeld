@@ -14,6 +14,7 @@ from .scene import source_from_dict
 
 from .observations import ID_PATTERN
 from .wire_magnetism import InfiniteStraightWire, WireAxisError, _float_token, _no_duplicate_pairs, _number, _vec
+from .wire_segment import FiniteStraightWireSegment
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class UniformMagneticField:
 
 SOURCE_TYPES = {
     "infinite_straight_wire": (InfiniteStraightWire, ("origin_m", "axis_direction", "current_A")),
+    "finite_straight_wire_segment": (FiniteStraightWireSegment, ("start_m", "end_m", "current_A")),
     "uniform_magnetic_field": (UniformMagneticField, ("B_T",)),
 }
 

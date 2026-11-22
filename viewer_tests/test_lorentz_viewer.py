@@ -89,3 +89,68 @@ def test_real_pyvista_renders_solid_sphere_and_default_electric_sources(tmp_path
     shot = tmp_path / "electric_defaults.png"
     assert main([str(model_path), "--screenshot", str(shot)]) == 0
     assert shot.exists() and shot.stat().st_size > 1000
+
+
+def test_real_pyvista_renders_finite_wire_segment_square_loop(tmp_path):
+    square = json.loads((Path(__file__).resolve().parents[1] / "examples/magnetic/square_loop_field.json").read_bytes())
+    model = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": square["sources"],
+        "electric_sources": [],
+        "particles": [
+            {"id": "ion", "mass_kg": 1e-10, "charge_C": 1e-3, "position_m": [0.2, 0.0, -0.5], "velocity_m_s": [0.1, 0.2, 1.0]},
+        ],
+        "time": {"duration_s": 1.0, "samples": 21},
+    }
+    model_path = tmp_path / "square_loop_lorentz.json"
+    model_path.write_text(json.dumps(model), encoding="utf-8")
+    shot = tmp_path / "square_loop_lorentz.png"
+    assert main([str(model_path), "--screenshot", str(shot)]) == 0
+    assert shot.exists() and shot.stat().st_size > 1000
+
+
+def test_real_pyvista_frames_distant_finite_segment_with_stationary_particle(tmp_path):
+    """PR #77 P2 regression: distant finite segment actor and camera framing include segment + particle."""
+    model = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {
+                "id": "far_seg",
+                "type": "finite_straight_wire_segment",
+                "start_m": [50.0, 0.0, 0.0],
+                "end_m": [50.0, 1.0, 0.0],
+                "current_A": 5.0,
+            }
+        ],
+        "electric_sources": [],
+        "particles": [
+            {
+                "id": "still",
+                "mass_kg": 1.0,
+                "charge_C": 0.0,
+                "position_m": [0.0, 0.0, 0.0],
+                "velocity_m_s": [0.0, 0.0, 0.0],
+            }
+        ],
+        "time": {"duration_s": 1.0, "samples": 2},
+    }
+    model_path = tmp_path / "far_seg_still.json"
+    model_path.write_text(json.dumps(model), encoding="utf-8")
+    pres = load_presentation_for_cli(model_path)
+    plot = render_lorentz_pyvista(pres, off_screen=True)
+    try:
+        plot.subplot(0, 0)
+        seg_actor = plot.renderer.actors.get("lorentz_segment_far_seg")
+        assert seg_actor is not None
+        sb = seg_actor.bounds
+        xmin, xmax, ymin, ymax, zmin, zmax = pres.bounds_m
+        assert xmin <= sb[0] and sb[1] <= xmax
+        assert ymin <= sb[2] and sb[3] <= ymax
+        assert zmin <= sb[4] and sb[5] <= zmax
+        # Camera focal point is centered on the source-inclusive bounds (~x=25), not x=0
+        focal = plot.camera.focal_point
+        assert 20.0 <= focal[0] <= 30.0
+    finally:
+        plot.close()

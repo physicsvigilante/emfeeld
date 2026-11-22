@@ -57,6 +57,7 @@ class SchematicSource:
     id: str
     kind: str
     origin_m: tuple[float, float, float] | None = None
+    end_m: tuple[float, float, float] | None = None
     direction: tuple[float, float, float] | None = None
     radius_m: float | None = None
     magnitude: float | None = None
@@ -204,6 +205,25 @@ def _extract_sources(source_model: dict | None) -> tuple[SchematicSource, ...]:
                     signed_strength=current,
                 )
             )
+        elif kind == "finite_straight_wire_segment":
+            start = _req_vec3(rec, "start_m")
+            end = _req_vec3(rec, "end_m")
+            diff = tuple(b - a for a, b in zip(start, end))
+            direction, length = _normalize(diff)
+            if direction is None or length == 0.0:
+                raise ValueError("finite_straight_wire_segment endpoints must be distinct")
+            current = _finite_number(rec.get("current_A"), "current_A")
+            out.append(
+                SchematicSource(
+                    domain="magnetic",
+                    id=ident,
+                    kind=kind,
+                    origin_m=start,
+                    end_m=end,
+                    direction=direction,
+                    signed_strength=current,
+                )
+            )
         elif kind == "uniform_magnetic_field":
             direction, mag = _normalize(_req_vec3(rec, "B_T"))
             out.append(
@@ -249,8 +269,31 @@ def _extract_sources(source_model: dict | None) -> tuple[SchematicSource, ...]:
     return tuple(out)
 
 
-def _compute_bounds(position_arrays: list[np.ndarray]) -> tuple[tuple[float, float, float, float, float, float], float]:
-    stacked = np.vstack(position_arrays)
+def _source_framing_points(sources: tuple[SchematicSource, ...]) -> list[np.ndarray]:
+    points: list[np.ndarray] = []
+    for src in sources:
+        if src.kind == "finite_straight_wire_segment" and src.origin_m is not None and src.end_m is not None:
+            points.append(np.asarray([src.origin_m, src.end_m], dtype=float))
+        elif src.domain == "electric" and src.kind == "point" and src.origin_m is not None:
+            points.append(np.asarray([src.origin_m], dtype=float))
+        elif (
+            src.domain == "electric"
+            and src.kind == "solid_sphere"
+            and src.origin_m is not None
+            and src.radius_m is not None
+        ):
+            o = np.asarray(src.origin_m, dtype=float)
+            r = float(src.radius_m)
+            points.append(np.asarray([o - r, o + r], dtype=float))
+    return points
+
+
+def _compute_bounds(
+    position_arrays: list[np.ndarray],
+    sources: tuple[SchematicSource, ...] = (),
+) -> tuple[tuple[float, float, float, float, float, float], float]:
+    all_arrays = list(position_arrays) + _source_framing_points(sources)
+    stacked = np.vstack(all_arrays)
     lo = np.min(stacked, axis=0)
     hi = np.max(stacked, axis=0)
     spans = hi - lo
@@ -351,7 +394,8 @@ def prepare_from_report(
         norm_drift = _optional_finite_number(row.get("normalized_energy_drift"), f"{ident}.normalized_energy_drift")
         parsed_ok.append((ident, mass_kg, charge_C, pos, vel, kin, pot, max_beta, norm_drift))
 
-    bounds_m, span = _compute_bounds([item[3] for item in parsed_ok])
+    sources = _extract_sources(source_model)
+    bounds_m, span = _compute_bounds([item[3] for item in parsed_ok], sources)
     marker_radius = 0.022 * span
     visuals = tuple(
         TrajectoryVisual(
@@ -384,7 +428,7 @@ def prepare_from_report(
         bounds_m=bounds_m,
         trajectories=visuals,
         failed_trajectories=tuple(failed),
-        sources=_extract_sources(source_model),
+        sources=sources,
         assumptions=str(report.get("assumptions", "")),
     )
 

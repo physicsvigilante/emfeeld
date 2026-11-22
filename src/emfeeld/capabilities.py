@@ -212,9 +212,11 @@ def get_capabilities() -> dict:
                           'quantity': 'instantaneous magnetic force in N at the referenced field probe',
                           'example': 'examples/magnetic/test_charge_force.json'},
             'sources': {kind: ['id', 'type', *keys] for kind, (_, keys) in MAGNETIC_SOURCE_TYPES.items()},
+            'finite_segment_note': 'A single finite_straight_wire_segment gives one straight filament Biot-Savart contribution; compose segments into a closed loop for steady DC current continuity.',
             'probe': ['id', 'position_m'], 'positions': 'world Cartesian metres',
             'output': 'per-source and total magnetic field vectors in tesla; unavailable totals are null',
             'example': 'examples/magnetic/two_wires.json',
+            'square_loop_example': 'examples/magnetic/square_loop_field.json',
         },
         'lorentz_motion': {
             'model_version': 1,

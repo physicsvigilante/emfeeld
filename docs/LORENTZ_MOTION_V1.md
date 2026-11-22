@@ -8,7 +8,7 @@ python -m emfeeld lorentz-motion examples/magnetic/crossed_field_trajectories.js
 
 Model version 1 uses kind `lorentz_motion` with exact top-level keys `model_version`, `kind`, `magnetic_sources`, `electric_sources`, `particles` and `time`.
 
-- `magnetic_sources` is a nonempty array of supported static magnetic sources (`uniform_magnetic_field`, `infinite_straight_wire`), each with a unique `id`.
+- `magnetic_sources` is a nonempty array of supported static magnetic sources (`uniform_magnetic_field`, `infinite_straight_wire`, `finite_straight_wire_segment`), each with a unique `id`.
 - `electric_sources` is a possibly empty array of trajectory-safe static electric sources (`point`, `solid_sphere`, `line`, `uniform`), sharing the source ID namespace with `magnetic_sources`. Discontinuous `shell` and `plane` electric sources are conservatively refused.
 - `particles` is a nonempty array of named independent test charges with exact keys `id`, `mass_kg` (> 0), `charge_C`, `position_m` (within ±1e5 m) and `velocity_m_s` (initial speed strictly below `c`).
 - `time` requires `duration_s` (> 0) and integer `samples` (2..20001), with optional positive `rtol`, `position_atol_m`, `velocity_atol_m_s` and `max_step_s` (defaulting to `1e-10`, `1e-9 m`, `1e-9 m/s` and `duration_s / 200`).

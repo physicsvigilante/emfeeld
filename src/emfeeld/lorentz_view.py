@@ -75,7 +75,10 @@ def _format_hud(presentation: LorentzPresentation, frame, status_text: str) -> s
             cues.append("teal arrow = B dir")
         if any(s.domain == "electric" and s.kind == "uniform" for s in presentation.sources):
             cues.append("gold arrow = E dir")
-        if any(s.domain == "magnetic" and s.kind == "infinite_straight_wire" for s in presentation.sources):
+        if any(
+            s.domain == "magnetic" and s.kind in ("infinite_straight_wire", "finite_straight_wire_segment")
+            for s in presentation.sources
+        ):
             cues.append("orange line = wire")
         if cues:
             lines.append("")
@@ -148,6 +151,34 @@ def render_lorentz_pyvista(
                     start=anchor - 0.1 * span * sign * axis,
                     direction=sign * axis,
                     scale=0.18 * span,
+                )
+                plot.add_mesh(arrow, color="#d95f02", show_scalar_bar=False)
+        elif (
+            src.domain == "magnetic"
+            and src.kind == "finite_straight_wire_segment"
+            and src.origin_m is not None
+            and src.end_m is not None
+            and src.direction is not None
+        ):
+            start = np.asarray(src.origin_m, dtype=float)
+            end = np.asarray(src.end_m, dtype=float)
+            axis = np.asarray(src.direction, dtype=float)
+            seg_len = float(np.linalg.norm(end - start))
+            plot.add_mesh(
+                pv.Line(start, end),
+                line_width=4,
+                color="#d95f02",
+                show_scalar_bar=False,
+                name=f"lorentz_segment_{src.id}",
+            )
+            if src.signed_strength and seg_len > 0:
+                sign = 1.0 if src.signed_strength > 0 else -1.0
+                mid = 0.5 * (start + end)
+                arrow_scale = min(0.18 * span, 0.45 * seg_len)
+                arrow = pv.Arrow(
+                    start=mid - 0.5 * arrow_scale * sign * axis,
+                    direction=sign * axis,
+                    scale=arrow_scale,
                 )
                 plot.add_mesh(arrow, color="#d95f02", show_scalar_bar=False)
         elif src.kind in ("uniform_magnetic_field", "uniform") and src.direction is not None:

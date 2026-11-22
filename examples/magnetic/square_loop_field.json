@@ -1,0 +1,48 @@
+{
+  "model_version": 1,
+  "kind": "static_magnetic_field",
+  "sources": [
+    {
+      "id": "edge_bottom",
+      "type": "finite_straight_wire_segment",
+      "start_m": [-1, -1, 0],
+      "end_m": [1, -1, 0],
+      "current_A": 5
+    },
+    {
+      "id": "edge_right",
+      "type": "finite_straight_wire_segment",
+      "start_m": [1, -1, 0],
+      "end_m": [1, 1, 0],
+      "current_A": 5
+    },
+    {
+      "id": "edge_top",
+      "type": "finite_straight_wire_segment",
+      "start_m": [1, 1, 0],
+      "end_m": [-1, 1, 0],
+      "current_A": 5
+    },
+    {
+      "id": "edge_left",
+      "type": "finite_straight_wire_segment",
+      "start_m": [-1, 1, 0],
+      "end_m": [-1, -1, 0],
+      "current_A": 5
+    }
+  ],
+  "probes": [
+    {
+      "id": "center",
+      "position_m": [0, 0, 0]
+    },
+    {
+      "id": "axis_z1",
+      "position_m": [0, 0, 1]
+    },
+    {
+      "id": "off_axis",
+      "position_m": [0.5, 0.25, 0.5]
+    }
+  ]
+}
