@@ -89,3 +89,22 @@ def test_real_pyvista_renders_solid_sphere_and_default_electric_sources(tmp_path
     shot = tmp_path / "electric_defaults.png"
     assert main([str(model_path), "--screenshot", str(shot)]) == 0
     assert shot.exists() and shot.stat().st_size > 1000
+
+
+def test_real_pyvista_renders_finite_wire_segment_square_loop(tmp_path):
+    square = json.loads((Path(__file__).resolve().parents[1] / "examples/magnetic/square_loop_field.json").read_bytes())
+    model = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": square["sources"],
+        "electric_sources": [],
+        "particles": [
+            {"id": "ion", "mass_kg": 1e-10, "charge_C": 1e-3, "position_m": [0.2, 0.0, -0.5], "velocity_m_s": [0.1, 0.2, 1.0]},
+        ],
+        "time": {"duration_s": 1.0, "samples": 21},
+    }
+    model_path = tmp_path / "square_loop_lorentz.json"
+    model_path.write_text(json.dumps(model), encoding="utf-8")
+    shot = tmp_path / "square_loop_lorentz.png"
+    assert main([str(model_path), "--screenshot", str(shot)]) == 0
+    assert shot.exists() and shot.stat().st_size > 1000

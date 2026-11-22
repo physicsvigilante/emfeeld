@@ -117,12 +117,15 @@ def _lorentz_acceleration(q_over_m_frac: Fraction, velocity, b_field, e_field=No
     return np.asarray(accel, dtype=float)
 
 
+_MAGNETIC_SOURCE_CLASSES = tuple(factory for factory, _ in SOURCE_TYPES.values())
+
+
 def _validate_magnetic_sources(magnetic_sources):
     sources = tuple(magnetic_sources)
     if not sources:
         raise ValueError("magnetic_sources must be nonempty")
     for src in sources:
-        if not isinstance(src, (InfiniteStraightWire, UniformMagneticField)):
+        if not isinstance(src, _MAGNETIC_SOURCE_CLASSES):
             raise ValueError(f"unsupported magnetic source: {type(src).__name__}")
     return sources
 

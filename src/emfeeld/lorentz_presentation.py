@@ -57,6 +57,7 @@ class SchematicSource:
     id: str
     kind: str
     origin_m: tuple[float, float, float] | None = None
+    end_m: tuple[float, float, float] | None = None
     direction: tuple[float, float, float] | None = None
     radius_m: float | None = None
     magnitude: float | None = None
@@ -200,6 +201,25 @@ def _extract_sources(source_model: dict | None) -> tuple[SchematicSource, ...]:
                     id=ident,
                     kind=kind,
                     origin_m=origin,
+                    direction=direction,
+                    signed_strength=current,
+                )
+            )
+        elif kind == "finite_straight_wire_segment":
+            start = _req_vec3(rec, "start_m")
+            end = _req_vec3(rec, "end_m")
+            diff = tuple(b - a for a, b in zip(start, end))
+            direction, length = _normalize(diff)
+            if direction is None or length == 0.0:
+                raise ValueError("finite_straight_wire_segment endpoints must be distinct")
+            current = _finite_number(rec.get("current_A"), "current_A")
+            out.append(
+                SchematicSource(
+                    domain="magnetic",
+                    id=ident,
+                    kind=kind,
+                    origin_m=start,
+                    end_m=end,
                     direction=direction,
                     signed_strength=current,
                 )
