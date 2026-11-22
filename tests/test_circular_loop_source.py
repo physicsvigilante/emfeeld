@@ -295,3 +295,101 @@ def test_filament_singularity_refusals_and_capabilities(tmp_path: Path):
     out = tmp_path / "helmholtz.json"
     assert cli_main(["magnetic-field", "examples/magnetic/helmholtz_coils_field.json", "--output", str(out)]) == 0
     assert json.loads(out.read_text(encoding="utf-8"))["status"] == "ok"
+
+
+def test_far_field_higher_order_dipole_null_and_two_loop_cancellation():
+    # P2 #1a: Single loop at exact dipole-component null (x=y=z=1e5, so 3z^2 - r^2 == 0).
+    # Must return the true nonzero octupole B_z ~ +2.3512214e-65 T, never 0.0.
+    loop = CircularCurrentLoop(center_m=(0, 0, 0), normal=(0, 0, 1), radius_m=1e-8, current_A=1.0)
+    b = loop.field_at((100000.0, 100000.0, 100000.0))
+    assert math.isclose(b[2], 2.3512214e-65, rel_tol=1e-6)
+
+    # P2 #1b: Two concentric loops with cancelling dipole moments (4*(1e-8)^2 - 1*(2e-8)^2 == 0).
+    # Must resolve the true nonzero octupole total (+3.1239021e-64, 0, -8.1221454e-64) T.
+    rep = evaluate_magnetic(json.dumps({
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {
+                "id": "inner",
+                "type": "circular_current_loop",
+                "center_m": [0.0, 0.0, 0.0],
+                "normal": [0.0, 0.0, 1.0],
+                "radius_m": 1e-8,
+                "current_A": 4.0,
+            },
+            {
+                "id": "outer",
+                "type": "circular_current_loop",
+                "center_m": [0.0, 0.0, 0.0],
+                "normal": [0.0, 0.0, 1.0],
+                "radius_m": 2e-8,
+                "current_A": -1.0,
+            },
+        ],
+        "probes": [{"id": "far", "position_m": [100000.0, 0.0, 100000.0]}],
+    }).encode("utf-8"))
+    assert rep["status"] == "ok"
+    tot = rep["probes"][0]["total_B_T"]
+    assert math.isclose(tot[0], 3.1239021e-64, rel_tol=1e-6)
+    assert tot[1] == 0.0
+    assert math.isclose(tot[2], -8.1221454e-64, rel_tol=1e-6)
+
+    # Exact opposite-current identical loops still cancel cleanly to exact (0, 0, 0).
+    rep_zero = evaluate_magnetic(json.dumps({
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {"id": "a", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1e-8, "current_A": 2.0},
+            {"id": "b", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1e-8, "current_A": -2.0},
+        ],
+        "probes": [{"id": "far", "position_m": [100000.0, 0.0, 100000.0]}],
+    }).encode("utf-8"))
+    assert rep_zero["status"] == "ok"
+    assert rep_zero["probes"][0]["total_B_T"] == [0.0, 0.0, 0.0]
+
+
+def test_resolved_filament_gap_translation_invariance():
+    # P2 #2: Translating both loop and probe by (0, 100000, 0) preserves the resolved x-gap (5e-10 m).
+    l0 = CircularCurrentLoop(center_m=(0.0, 0.0, 0.0), normal=(0.0, 0.0, 1.0), radius_m=1.0, current_A=1.0)
+    l1 = CircularCurrentLoop(center_m=(0.0, 100000.0, 0.0), normal=(0.0, 0.0, 1.0), radius_m=1.0, current_A=1.0)
+    b0 = l0.field_at((1.0000000005, 0.0, 0.0))
+    b1 = l1.field_at((1.0000000005, 100000.0, 0.0))
+    assert np.allclose(b0, b1, rtol=1e-13, atol=0.0)
+
+    # Unresolved along-axis gap when translated along the gap coordinate still fails closed.
+    l_x = CircularCurrentLoop(center_m=(90000.0, 0.0, 0.0), normal=(0.0, 0.0, 1.0), radius_m=1.0, current_A=1.0)
+    with pytest.raises(WireAxisError):
+        l_x.field_at((90001.0 + 2.0 * math.ulp(90001.0), 0.0, 0.0))
+
+
+def test_tilted_loop_analytic_bounds_enclosure():
+    # P2 #3: Tilted loop center=(0,0,0), normal=(2,1,1), R=1 has exact y/z extents +/-sqrt(5/6).
+    model = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {
+                "id": "tilted",
+                "type": "circular_current_loop",
+                "center_m": [0.0, 0.0, 0.0],
+                "normal": [2.0, 1.0, 1.0],
+                "radius_m": 1.0,
+                "current_A": 1.0,
+            }
+        ],
+        "electric_sources": [],
+        "particles": [
+            {"id": "still", "mass_kg": 1.0, "charge_C": 0.0, "position_m": [0.0, 0.0, 0.0], "velocity_m_s": [0.0, 0.0, 0.0]},
+        ],
+        "time": {"duration_s": 1.0, "samples": 2},
+    }
+    raw = json.dumps(model).encode("utf-8")
+    rep = evaluate_lorentz(raw)
+    pres = prepare_from_report(rep, source_model=model, source_model_raw=raw)
+    xmin, xmax, ymin, ymax, zmin, zmax = pres.bounds_m
+    ex_x = math.sqrt(1.0 / 3.0)
+    ex_yz = math.sqrt(5.0 / 6.0)
+    assert xmin <= -ex_x and xmax >= ex_x
+    assert ymin <= -ex_yz and ymax >= ex_yz
+    assert zmin <= -ex_yz and zmax >= ex_yz

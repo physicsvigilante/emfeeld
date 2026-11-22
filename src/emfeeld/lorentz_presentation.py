@@ -302,12 +302,10 @@ def _source_framing_points(sources: tuple[SchematicSource, ...]) -> list[np.ndar
         ):
             o = np.asarray(src.origin_m, dtype=float)
             n = np.asarray(src.direction, dtype=float)
-            ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-            u = np.cross(n, ref)
-            u = u / np.linalg.norm(u)
-            v = np.cross(n, u)
             r = float(src.radius_m)
-            points.append(np.asarray([o + r * u, o - r * u, o + r * v, o - r * v], dtype=float))
+            # Exact axis-wise analytic extents of a circle in 3D: center_i +/- R * sqrt(1 - n_hat_i^2).
+            extents = r * np.sqrt(np.maximum(0.0, 1.0 - n * n))
+            points.append(np.asarray([o - extents, o + extents], dtype=float))
         elif src.domain == "electric" and src.kind == "point" and src.origin_m is not None:
             points.append(np.asarray([src.origin_m], dtype=float))
         elif (

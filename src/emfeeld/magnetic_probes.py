@@ -1,5 +1,6 @@
 """Static magnetic source composition and point probes, in world coordinates."""
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from fractions import Fraction
 import hashlib
 import json
@@ -12,7 +13,7 @@ from scipy.constants import c, epsilon_0, mu_0
 from .fields import DomainError
 from .scene import source_from_dict
 
-from .circular_loop_source import CircularCurrentLoop
+from .circular_loop_source import CircularCurrentLoop, _dec_to_float_checked as _loop_dec_to_float
 from .observations import ID_PATTERN
 from .wire_magnetism import InfiniteStraightWire, WireAxisError, _float_token, _no_duplicate_pairs, _number, _vec
 from .wire_segment import FiniteStraightWireSegment
@@ -27,6 +28,9 @@ class UniformMagneticField:
 
     def field_at(self, position_m):
         return self.B_T
+
+    def field_at_decimal(self, exact_point, min_prec: int = 64):
+        return tuple(Decimal.from_float(float(x)) for x in self.B_T)
 
 
 SOURCE_TYPES = {
@@ -63,6 +67,52 @@ def _component_sum(values):
     except OverflowError:
         # An intermediate sum may overflow even if the final sum is finite.
         return float(sum(map(Fraction.from_float, values)))
+
+
+def _refine_cancelled_loop_total(sources, position, exact_position, float_totals, vectors):
+    """Refine severely cancelled multi-source magnetic totals involving CircularCurrentLoop."""
+    cancelled = []
+    for axis, (tot, comp) in enumerate(zip(float_totals, zip(*vectors))):
+        mag = math.fsum(abs(v) for v in comp)
+        if mag > 0.0 and abs(tot) <= 1e-12 * mag:
+            cancelled.append(axis)
+    if not cancelled:
+        return float_totals
+
+    if not all(hasattr(src, "field_at_decimal") for _, src in sources):
+        raise ValueError("unresolved_total_field_cancellation")
+
+    pt_exact = (
+        tuple(exact_position)
+        if exact_position is not None
+        else tuple(Fraction(float(x)) for x in position)
+    )
+    resolved: dict[int, float] = {}
+    zero_at_128: set[int] = set()
+    for prec in (128, 256):
+        pending = [ax for ax in cancelled if ax not in resolved]
+        if not pending:
+            break
+        dec_vecs = [src.field_at_decimal(pt_exact, min_prec=prec) for _, src in sources]
+        with localcontext() as ctx:
+            ctx.prec = prec
+            scale = Decimal(10) ** (prec - 20)
+            for ax in pending:
+                tot_d = sum((v[ax] for v in dec_vecs), Decimal(0))
+                mag_d = sum((abs(v[ax]) for v in dec_vecs), Decimal(0))
+                if tot_d == 0:
+                    if prec == 128:
+                        zero_at_128.add(ax)
+                    elif ax in zero_at_128:
+                        resolved[ax] = 0.0
+                elif abs(tot_d) * scale >= mag_d:
+                    resolved[ax] = _loop_dec_to_float(tot_d)
+    if len(resolved) != len(cancelled):
+        raise ValueError("unresolved_total_field_cancellation")
+    out = list(float_totals)
+    for ax, val in resolved.items():
+        out[ax] = val
+    return out
 
 
 def _probe(ident, position, sources, *, electric=False, exact_position=None):
@@ -103,9 +153,16 @@ def _probe(ident, position, sources, *, electric=False, exact_position=None):
         row["status"] = "ok"
     else:
         try:
-            row[total_key] = [_component_sum(component) for component in zip(*vectors)]
+            totals = [_component_sum(component) for component in zip(*vectors)]
+            if (
+                not electric
+                and len(vectors) > 1
+                and any(isinstance(src, CircularCurrentLoop) for _, src in sources)
+            ):
+                totals = _refine_cancelled_loop_total(sources, position, exact_position, totals, vectors)
+            row[total_key] = totals
             row["status"] = "ok"
-        except OverflowError:
+        except (OverflowError, ValueError):
             row.update(status="numerical_error", reason="unrepresentable_total_field")
     return row
 
