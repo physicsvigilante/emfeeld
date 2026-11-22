@@ -1,6 +1,7 @@
 """Regressions for PR #82 project hardening and consolidation findings."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -9,9 +10,10 @@ import numpy as np
 import pytest
 
 from emfeeld.capabilities import get_capabilities
+from emfeeld.circular_loop_source import CircularCurrentLoop
 from emfeeld.dipole_lesson import parse_lesson as parse_dipole_lesson
 from emfeeld.grounded_plane import evaluate as evaluate_plane
-from emfeeld.lorentz_dynamics import evaluate as evaluate_lorentz, integrate_lorentz
+from emfeeld.lorentz_dynamics import _total_magnetic_field, evaluate as evaluate_lorentz, integrate_lorentz
 from emfeeld.magnetic_probes import UniformMagneticField, evaluate as evaluate_magnetic
 from emfeeld.model_revisions import decode as decode_revision
 from emfeeld.observations import load_packet
@@ -203,3 +205,133 @@ def test_lorentz_rtol_below_scipy_float64_floor_rejected():
     rep = evaluate_lorentz(json.dumps(base).encode("utf-8"))
     assert rep["status"] == "ok"
     assert rep["solver"]["rtol"] == 1e-13
+
+
+def test_proportional_normal_cancellation_above_256_raw_magnitudes_static_and_lorentz():
+    # Exact R2 witness: 257 coincident unit-radius loops with normals [0,0,1]..[0,0,257]
+    # and currents summing to exact 0. Must cancel in both static probes and Lorentz motion,
+    # matching the unscaled [0,0,1] normal reference.
+    currents = [1.0] * 129 + [-1.0] * 127 + [-2.0]
+    scaled_sources = [
+        {
+            "id": f"l{i}",
+            "type": "circular_current_loop",
+            "center_m": [0.0, 0.0, 0.0],
+            "normal": [0.0, 0.0, float(i + 1)],
+            "radius_m": 1.0,
+            "current_A": current,
+        }
+        for i, current in enumerate(currents)
+    ]
+    unit_sources = [{**s, "normal": [0.0, 0.0, 1.0]} for s in scaled_sources]
+
+    for sources in (scaled_sources, unit_sources):
+        static_pkt = {
+            "model_version": 1,
+            "kind": "static_magnetic_field",
+            "sources": sources,
+            "probes": [{"id": "p", "position_m": [0.0, 0.0, 0.0]}],
+        }
+        rep = evaluate_magnetic(json.dumps(static_pkt).encode("utf-8"))
+        assert rep["status"] == "ok"
+        assert rep["probes"][0]["status"] == "ok"
+        assert rep["probes"][0]["total_B_T"] == [0.0, 0.0, 0.0]
+
+        loop_objs = [
+            CircularCurrentLoop(
+                center_m=tuple(s["center_m"]),
+                normal=tuple(s["normal"]),
+                radius_m=s["radius_m"],
+                current_A=s["current_A"],
+            )
+            for s in sources
+        ]
+        B_lorentz = _total_magnetic_field(loop_objs, np.array([0.0, 0.0, 0.0]))
+        assert np.array_equal(B_lorentz, np.zeros(3))
+
+    # Non-coincident mirror-reflected (Helmholtz + anti-Helmholtz) loops with 257 distinct
+    # raw normal magnitudes also reduce to one primitive normal class and match unit normals.
+    mirror_scaled = []
+    for i in range(257):
+        scale = float(i + 1)
+        mirror_scaled.append({
+            "id": f"top_{i}",
+            "type": "circular_current_loop",
+            "center_m": [0.0, 0.0, 0.5],
+            "normal": [0.0, 0.0, scale],
+            "radius_m": 1.0,
+            "current_A": 1.0,
+        })
+        mirror_scaled.append({
+            "id": f"bot_{i}",
+            "type": "circular_current_loop",
+            "center_m": [0.0, 0.0, -0.5],
+            "normal": [0.0, 0.0, scale + 0.5],
+            "radius_m": 1.0,
+            "current_A": -1.0,
+        })
+    mirror_unit = [{**s, "normal": [0.0, 0.0, 1.0]} for s in mirror_scaled]
+    for sources in (mirror_scaled, mirror_unit):
+        rep = evaluate_magnetic(json.dumps({
+            "model_version": 1,
+            "kind": "static_magnetic_field",
+            "sources": sources,
+            "probes": [{"id": "mid", "position_m": [0.0, 0.0, 0.0]}],
+        }).encode("utf-8"))
+        assert rep["status"] == "ok"
+        assert rep["probes"][0]["total_B_T"] == [0.0, 0.0, 0.0]
+
+    # 300 coincident opposite pairs with distinct non-square-equivalent oblique normals [1, k, 0]
+    # cancel in O(N) before generalized observation-point grouping.
+    oblique_pairs = []
+    for k in range(1, 301):
+        oblique_pairs.append({
+            "id": f"op_{k}",
+            "type": "circular_current_loop",
+            "center_m": [0.0, 0.0, 0.0],
+            "normal": [1.0, float(k), 0.0],
+            "radius_m": 1.0,
+            "current_A": 1.0,
+        })
+        oblique_pairs.append({
+            "id": f"om_{k}",
+            "type": "circular_current_loop",
+            "center_m": [0.0, 0.0, 0.0],
+            "normal": [2.0, float(2 * k), 0.0],
+            "radius_m": 1.0,
+            "current_A": -1.0,
+        })
+    rep_oblique = evaluate_magnetic(json.dumps({
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": oblique_pairs,
+        "probes": [{"id": "origin", "position_m": [0.0, 0.0, 0.0]}],
+    }).encode("utf-8"))
+    assert rep_oblique["status"] == "ok"
+    assert rep_oblique["probes"][0]["total_B_T"] == [0.0, 0.0, 0.0]
+
+
+def test_question_first_trial_rejects_underflow_to_zero_end_to_end(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "question_first_trial_v1_hardening",
+        root / "verification/question_first_trial_v1.py",
+    )
+    trial = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trial)
+
+    q_path = tmp_path / "question.json"
+    q_path.write_bytes((root / "examples/question_first_v1/developer_question.json").read_bytes())
+    lock = tmp_path / "lock"
+    trial.freeze(q_path, lock)
+
+    raw_packet = (root / "examples/question_first_v1/developer_packet.json").read_text(encoding="utf-8")
+    # Inject a nonzero float64 underflow token into a field component that would
+    # otherwise silently decode as 0.0 and yield a misleading "ok" report.
+    assert "[0, -2, 0]" in raw_packet
+    bad_packet = tmp_path / "underflow_packet.json"
+    bad_packet.write_text(raw_packet.replace("[0, -2, 0]", "[0, 1e-400, 0]", 1), encoding="utf-8")
+    out = tmp_path / "attempt"
+    with pytest.raises(ValueError, match="not representable as finite float64"):
+        trial.assess(lock, bad_packet, out)
+    assert not out.exists()

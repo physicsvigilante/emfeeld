@@ -20,6 +20,7 @@ import sys
 from typing import Any
 from emfeeld.output_safety import protect_saved_evidence
 
+from emfeeld.numeric_tokens import finite_float
 from emfeeld.observations import packet_from_dict, run_packet
 from emfeeld.scene import strict_keys
 
@@ -61,7 +62,7 @@ def _parse_json(raw: bytes) -> Any:
         raise ValueError(f'nonfinite JSON token: {token}')
 
     return json.loads(raw.decode('utf-8'), object_pairs_hook=no_duplicate_keys,
-                      parse_constant=no_nonfinite)
+                      parse_float=finite_float, parse_constant=no_nonfinite)
 
 
 def _string(value: Any, name: str, *, maximum: int = 1024) -> str:

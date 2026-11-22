@@ -107,32 +107,49 @@ def _axial_pairs_cancel(pairs: list[tuple[Fraction, Fraction]]) -> bool:
     return all(total_c == 0 for _, total_c in classes)
 
 
+def _primitive_normal(normal) -> tuple[tuple[int, int, int], int, int]:
+    """Exact positive-rescaled primitive integer normal, its squared norm, and canonical sign."""
+    n_frac = tuple(Fraction(x) for x in normal)
+    den_lcm = math.lcm(n_frac[0].denominator, n_frac[1].denominator, n_frac[2].denominator)
+    ints = tuple(int(c * den_lcm) for c in n_frac)
+    g = math.gcd(abs(ints[0]), abs(ints[1]), abs(ints[2]))
+    prim = (ints[0] // g, ints[1] // g, ints[2] // g)
+    n_sq = prim[0] * prim[0] + prim[1] * prim[1] + prim[2] * prim[2]
+    orient = 1
+    for comp in prim:
+        if comp != 0:
+            orient = 1 if comp > 0 else -1
+            break
+    return prim, n_sq, orient
+
+
 def _loop_symmetry_terms(
     loop: CircularCurrentLoop,
     pt_exact: tuple[Fraction, Fraction, Fraction],
     axis: int,
+    prim_n: tuple[int, int, int],
+    n_sq_int: int,
 ) -> tuple[tuple[Fraction, Fraction, Fraction], tuple[Fraction, Fraction], Fraction]:
     """Exact observation-point invariants (R^2, rho^2, z^2) and algebraic axial/radial coefficients.
 
-    For any loop L at observation point p:
-      B_{L, axis}(p) = (I * n_axis / sqrt(|n|^2)) * f_z(R^2, rho^2, z^2)
-                     + (I * sign(disp.n) * rho_axis / sqrt(rho^2)) * f_rho(R^2, rho^2, z^2)
+    For any loop L at observation point p with primitive integer normal prim_n:
+      B_{L, axis}(p) = (I * prim_n_axis / sqrt(|prim_n|^2)) * f_z(R^2, rho^2, z^2)
+                     + (I * sign(disp.prim_n) * rho_axis / sqrt(rho^2)) * f_rho(R^2, rho^2, z^2)
     Loops sharing the exact rational triple (R^2, rho^2, z^2) share identical f_z, f_rho and sqrt(rho^2).
     """
     c_frac = tuple(Fraction(x) for x in loop.center_m)
-    n_frac = tuple(Fraction(x) for x in loop.normal)
     r_frac = Fraction(loop.radius_m)
     i_frac = Fraction(loop.current_A)
-    n_sq = sum(x * x for x in n_frac)
+    n_sq = Fraction(n_sq_int)
     disp = tuple(pi - ci for pi, ci in zip(pt_exact, c_frac))
-    dot_dn = sum(di * ni for di, ni in zip(disp, n_frac))
+    dot_dn = sum(di * ni for di, ni in zip(disp, prim_n))
     z_sq = (dot_dn * dot_dn) / n_sq
     proj = dot_dn / n_sq
-    rho_vec = tuple(di - proj * ni for di, ni in zip(disp, n_frac))
+    rho_vec = tuple(di - proj * ni for di, ni in zip(disp, prim_n))
     rho_sq = sum(x * x for x in rho_vec)
 
     inv_key = (r_frac * r_frac, rho_sq, z_sq)
-    axial_pair = (i_frac * n_frac[axis], n_sq)
+    axial_pair = (i_frac * prim_n[axis], n_sq)
     if dot_dn == 0 or rho_sq == 0:
         radial_coeff = Fraction(0)
     else:
@@ -149,23 +166,39 @@ def _algebraically_cancel_sources(
     """Remove provably exact-zero source groups at pt_exact on `axis`.
 
     Proves exact cancellation for:
-      - CircularCurrentLoop groups sharing exact rational invariants (R^2, rho^2, z^2)
-        whose axial and radial algebraic coefficients both sum to exact 0 (covering
-        coincident opposite loops, Helmholtz symmetry-plane radial cancellation,
-        anti-Helmholtz midpoint cancellation, and rotated mirror pairs).
+      - Coincident CircularCurrentLoop groups with proportional/antiparallel normals whose
+        exact oriented net current is 0 (O(N), independent of raw normal magnitude count).
+      - Remaining CircularCurrentLoop groups sharing exact rational invariants (R^2, rho^2, z^2)
+        whose primitive-normal axial and radial algebraic coefficients both sum to exact 0
+        (covering Helmholtz symmetry-plane radial cancellation, anti-Helmholtz midpoint
+        cancellation, and rotated mirror pairs).
       - UniformMagneticField groups whose exact Fraction sum on `axis` is 0.
     """
-    loop_groups: dict[tuple, list[tuple[CircularCurrentLoop, float, tuple[Fraction, Fraction], Fraction]]] = {}
+    coincident_loops: dict[tuple, list[tuple[CircularCurrentLoop, float, tuple[int, int, int], int, int]]] = {}
     uniforms: list[tuple[UniformMagneticField, float]] = []
     others: list[tuple] = []
     for src, val in active_pairs:
         if isinstance(src, CircularCurrentLoop):
-            inv_key, axial_pair, radial_coeff = _loop_symmetry_terms(src, pt_exact, axis)
-            loop_groups.setdefault(inv_key, []).append((src, val, axial_pair, radial_coeff))
+            prim_n, n_sq_int, orient = _primitive_normal(src.normal)
+            canon_n = (orient * prim_n[0], orient * prim_n[1], orient * prim_n[2])
+            coinc_key = (
+                tuple(Fraction(x) for x in src.center_m),
+                canon_n,
+                Fraction(src.radius_m),
+            )
+            coincident_loops.setdefault(coinc_key, []).append((src, val, prim_n, n_sq_int, orient))
         elif isinstance(src, UniformMagneticField):
             uniforms.append((src, val))
         else:
             others.append((src, val))
+    loop_groups: dict[tuple, list[tuple[CircularCurrentLoop, float, tuple[Fraction, Fraction], Fraction]]] = {}
+    for group in coincident_loops.values():
+        net_current = sum((orient * Fraction(src.current_A) for src, _, _, _, orient in group), Fraction(0))
+        if net_current == 0:
+            continue
+        for src, val, prim_n, n_sq_int, _ in group:
+            inv_key, axial_pair, radial_coeff = _loop_symmetry_terms(src, pt_exact, axis, prim_n, n_sq_int)
+            loop_groups.setdefault(inv_key, []).append((src, val, axial_pair, radial_coeff))
     remaining = list(others)
     for items in loop_groups.values():
         net_radial = sum((rc for _, _, _, rc in items), Fraction(0))
