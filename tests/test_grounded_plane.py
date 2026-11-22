@@ -272,3 +272,72 @@ def test_capabilities_lists_grounded_plane():
     assert gp["model_version"] == 1
     assert gp["kind"] == "grounded_conducting_plane"
     assert gp["example"] == "examples/conductors/grounded_plane_charges.json"
+
+
+def test_cancellation_safe_and_permutation_invariant_across_field_surface_force_and_energy():
+    """Regression for PR #78 P2: 72-decade cancellation across charge permutations."""
+    import itertools
+
+    charges = [
+        {"id": "a", "position_m": [1, 0, 1], "charge_C": 1e-9},
+        {"id": "tiny", "position_m": [2, 0, 1], "charge_C": 1e-80},
+        {"id": "b", "position_m": [-1, 0, 1], "charge_C": 1e-9},
+    ]
+    # Exact analytic E_x at p=(0,0,1) from tiny alone:
+    # free disp = (-2, 0, 0), r = 2; image at (2, 0, -1), disp = (-2, 0, 2), r = sqrt(8)
+    expected_ex = K_E * 1e-80 * (-2.0 / 8.0 + 2.0 / (8.0**1.5))
+
+    for perm in itertools.permutations(charges):
+        model = {
+            "model_version": 1,
+            "kind": "grounded_conducting_plane",
+            "plane": {"origin_m": [0, 0, 0], "normal": [0, 0, 1]},
+            "free_charges": list(perm),
+            "probes": [{"id": "p", "position_m": [0, 0, 1]}],
+            "surface_probes": [{"id": "s", "position_m": [0, 0, 0]}],
+            "charge_force_observations": [{"id": "ft", "charge_id": "tiny"}],
+        }
+        rep = run(model)
+        assert rep["status"] == "ok"
+        assert rep["probes"][0]["E_N_C"][0] == pytest.approx(expected_ex, rel=1e-14, abs=0)
+
+    # Analogous 72-decade cancellation in surface density sigma, charge force F_x, and energy
+    opp_charges = [
+        {"id": "pos", "position_m": [1, 0, 1], "charge_C": 1e-9},
+        {"id": "tiny", "position_m": [0, 0, 1], "charge_C": 1e-80},
+        {"id": "neg", "position_m": [-1, 0, 1], "charge_C": -1e-9},
+    ]
+    expected_sigma0 = -1e-80 / (2.0 * math.pi)
+    # At tiny=(0,0,1): pos and neg have symmetric +x / -x displacements with opposite charges -> F_x adds, F_z cancels!
+    # Check sigma at (0,0,0) where pos and neg cancel identically, leaving only tiny!
+    for perm in itertools.permutations(opp_charges):
+        model = {
+            "model_version": 1,
+            "kind": "grounded_conducting_plane",
+            "plane": {"origin_m": [0, 0, 0], "normal": [0, 0, 1]},
+            "free_charges": list(perm),
+            "surface_probes": [{"id": "s0", "position_m": [0, 0, 0]}],
+            "charge_force_observations": [{"id": "ft", "charge_id": "tiny"}],
+        }
+        rep = run(model)
+        assert rep["status"] == "ok"
+        assert rep["surface_probes"][0]["sigma_C_per_m2"] == pytest.approx(expected_sigma0, rel=1e-14, abs=0)
+        # On tiny at (0,0,1), pos and neg have opposite charges at symmetric x=+-1, z=1:
+        # their free-charge and image-charge F_z contributions cancel identically, leaving only tiny's own image force!
+        # Wait: tiny's own image force F_z = -(1e-80)^2 / (16 pi eps0) ~ -1e-151 N (normal binary64!).
+        expected_fz_tiny = -(1e-80**2) / (16.0 * math.pi * epsilon_0)
+        assert rep["charge_force_observations"][0]["total_force_N"][2] == pytest.approx(expected_fz_tiny, rel=1e-14, abs=0)
+
+    # Assembly energy cancellation: two equal-and-opposite image-pair contributions + tiny charge
+    # Verify system_interaction_energy is permutation-invariant across all 6 orderings
+    u_vals = []
+    for perm in itertools.permutations(opp_charges):
+        rep = run({
+            "model_version": 1,
+            "kind": "grounded_conducting_plane",
+            "plane": {"origin_m": [0, 0, 0], "normal": [0, 0, 1]},
+            "free_charges": list(perm),
+            "surface_probes": [{"id": "s0", "position_m": [0, 0, 0]}],
+        })
+        u_vals.append(rep["system_interaction_energy"]["value_J"])
+    assert len(set(u_vals)) == 1

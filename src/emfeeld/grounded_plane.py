@@ -24,7 +24,6 @@ import json
 import math
 import re
 
-import numpy as np
 from scipy.constants import epsilon_0
 
 from .magnetic_probes import _keys, _records
@@ -36,9 +35,11 @@ KIND = "grounded_conducting_plane"
 BOUND_M = 1e5
 
 _PI_DEC = Decimal("3.1415926535897932384626433832795028841971693993751058209749445923")
-_TINY = float(np.finfo(float).tiny)
+_TINY = float(math.ldexp(1.0, -1022))  # np.finfo(float).tiny
 _SUBNORMAL_TOL_DEC = Decimal(8) * Decimal.from_float(math.ulp(1.0))
 _RES_DEC = Decimal(64) * Decimal.from_float(math.ulp(1.0))
+_ADAPTIVE_PRECS = (64, 160, 360, 720)
+_GUARD_DIGITS = 20
 
 ASSUMPTIONS = (
     "infinite ideal grounded conducting plane (V = 0) with prescribed static free point charges "
@@ -63,6 +64,48 @@ def _dec_to_float_checked(comp_d: Decimal, label: str) -> float:
         if val == 0.0 or abs(Decimal.from_float(val) / comp_d - Decimal(1)) > _SUBNORMAL_TOL_DEC:
             raise ValueError(f"nonzero {label} component lost precision")
     return val
+
+
+def _sum_terms_adaptive(term_builder, label: str) -> tuple[Fraction, ...]:
+    """Order-independent exact-Fraction sum over adaptive-precision Decimal terms.
+
+    `term_builder()` is called inside a `localcontext(prec=prec)` block and must
+    return a tuple of lists of unscaled Decimal terms (one list per output scalar).
+    Each list is summed exactly in Fraction; if cancellation consumes more than
+    `prec - _GUARD_DIGITS` digits (or produces exact zero from nonzero terms at the
+    lowest precision), precision escalates through `_ADAPTIVE_PRECS`. If a nonzero
+    aggregate remains unresolved at max precision, raises ValueError.
+    """
+    last_totals: tuple[Fraction, ...] = ()
+    for prec in _ADAPTIVE_PRECS:
+        with localcontext() as ctx:
+            ctx.prec = prec
+            term_lists = term_builder()
+        totals: list[Fraction] = []
+        resolved = True
+        scale_factor = 10 ** (prec - _GUARD_DIGITS)
+        for terms in term_lists:
+            total = Fraction(0)
+            mag = Fraction(0)
+            for t in terms:
+                if t != 0:
+                    ft = Fraction(t)
+                    total += ft
+                    mag += abs(ft)
+            totals.append(total)
+            if mag == 0:
+                continue
+            if total == 0:
+                # Re-check exact cancellation once at 160 digits to guard against
+                # 64-digit rounding of distinct irrational terms.
+                if prec < 160:
+                    resolved = False
+            elif abs(total) * scale_factor < mag:
+                resolved = False
+        last_totals = tuple(totals)
+        if resolved:
+            return last_totals
+    raise ValueError(f"unresolved cancellation in {label}")
 
 
 @dataclass(frozen=True)
@@ -101,14 +144,18 @@ class GroundedPlane:
             norm_d = _frac_to_dec(self.normal_sq_frac).sqrt()
             return tuple(float(_frac_to_dec(c) / norm_d) for c in self.normal_frac)
 
-    def signed_distance_dec(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
-        """Signed perpendicular distance s = (p - p0) . n_hat in 64-digit Decimal."""
+    def signed_distance_in_ctx(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
+        """Signed perpendicular distance s = (p - p0) . n_hat using active Decimal context."""
         o = self.origin_frac
         n = self.normal_frac
         dot = sum((pi - oi) * ni for pi, oi, ni in zip(point_frac, o, n))
+        return _frac_to_dec(dot) / _frac_to_dec(self.normal_sq_frac).sqrt()
+
+    def signed_distance_dec(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
+        """Signed perpendicular distance s = (p - p0) . n_hat in 64-digit Decimal."""
         with localcontext() as ctx:
             ctx.prec = 64
-            return _frac_to_dec(dot) / _frac_to_dec(self.normal_sq_frac).sqrt()
+            return self.signed_distance_in_ctx(point_frac)
 
     def reflect_frac(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> tuple[Fraction, Fraction, Fraction]:
         """Exact rational mirror reflection across the plane: r' = r - 2 ((r-p0).n / |n|^2) n."""
@@ -142,13 +189,12 @@ def _coulomb_k_dec() -> Decimal:
     return Decimal(1) / (Decimal(4) * _PI_DEC * _frac_to_dec(Fraction(epsilon_0)))
 
 
-def _point_pair_contribution_dec(
+def _unscaled_point_term_in_ctx(
     target_frac: tuple[Fraction, Fraction, Fraction],
     src_frac: tuple[Fraction, Fraction, Fraction],
     charge_C: float,
-    k_dec: Decimal,
 ):
-    """Return (E_vec_dec, V_dec) from a single point charge, raising ValueError if on/near source."""
+    """Return unscaled (q * disp / r^3, q / r) in active Decimal context (no k_e factor)."""
     if charge_C == 0.0:
         return (Decimal(0), Decimal(0), Decimal(0)), Decimal(0)
     disp = tuple(ti - si for ti, si in zip(target_frac, src_frac))
@@ -160,10 +206,10 @@ def _point_pair_contribution_dec(
     if r_d <= tol:
         raise ZeroDivisionError("on_or_unresolved_near_free_charge")
     q_d = _frac_to_dec(Fraction(charge_C))
-    coeff_v = k_dec * q_d / r_d
-    coeff_e = coeff_v / _frac_to_dec(r2)
-    e_vec = tuple(coeff_e * _frac_to_dec(d) for d in disp)
-    return e_vec, coeff_v
+    v_term = q_d / r_d
+    e_coeff = v_term / _frac_to_dec(r2)
+    e_vec = tuple(e_coeff * _frac_to_dec(d) for d in disp)
+    return e_vec, v_term
 
 
 def _evaluate_field_probe(
@@ -173,74 +219,86 @@ def _evaluate_field_probe(
     charges: list[tuple[FreePointCharge, tuple[Fraction, Fraction, Fraction]]],
 ) -> dict:
     p_frac = tuple(Fraction(x) for x in position_m)
-    with localcontext() as ctx:
-        ctx.prec = 64
-        s_dec = plane.signed_distance_dec(p_frac)
-        tol_plane = plane.plane_tolerance_dec(p_frac)
-        base = dict(probe_id=ident, position_m=list(position_m), signed_distance_m=float(s_dec))
+    s_dec = plane.signed_distance_dec(p_frac)
+    tol_plane = plane.plane_tolerance_dec(p_frac)
+    base = dict(probe_id=ident, position_m=list(position_m), signed_distance_m=float(s_dec))
 
-        if s_dec < -tol_plane:
-            return dict(
-                base,
-                region="conductor_interior",
-                E_N_C=[0.0, 0.0, 0.0],
-                V_V=0.0,
-                status="ok",
-            )
-        if abs(s_dec) <= tol_plane:
-            return dict(
-                base,
-                region="conducting_surface",
-                E_N_C=None,
-                V_V=0.0,
-                status="domain_error",
-                reason="on_or_unresolved_near_conducting_plane",
-            )
+    if s_dec < -tol_plane:
+        return dict(
+            base,
+            region="conductor_interior",
+            E_N_C=[0.0, 0.0, 0.0],
+            V_V=0.0,
+            status="ok",
+        )
+    if abs(s_dec) <= tol_plane:
+        return dict(
+            base,
+            region="conducting_surface",
+            E_N_C=None,
+            V_V=0.0,
+            status="domain_error",
+            reason="on_or_unresolved_near_conducting_plane",
+        )
 
-        # Physical vacuum half-space (s > tol_plane): free charges + mathematical images.
-        k_dec = _coulomb_k_dec()
-        ex = ey = ez = v_tot = Decimal(0)
+    def _build_terms():
+        ex_t, ey_t, ez_t, v_t = [], [], [], []
         for ch, img_frac in charges:
-            try:
-                e_free, v_free = _point_pair_contribution_dec(p_frac, ch.position_frac, ch.charge_C, k_dec)
-                e_img, v_img = _point_pair_contribution_dec(p_frac, img_frac, -ch.charge_C, k_dec)
-            except ZeroDivisionError:
-                return dict(
-                    base,
-                    region="physical_half_space",
-                    E_N_C=None,
-                    V_V=None,
-                    status="domain_error",
-                    reason="on_or_unresolved_near_free_charge",
-                )
-            ex += e_free[0] + e_img[0]
-            ey += e_free[1] + e_img[1]
-            ez += e_free[2] + e_img[2]
-            v_tot += v_free + v_img
+            ef, vf = _unscaled_point_term_in_ctx(p_frac, ch.position_frac, ch.charge_C)
+            ei, vi = _unscaled_point_term_in_ctx(p_frac, img_frac, -ch.charge_C)
+            ex_t.extend((ef[0], ei[0]))
+            ey_t.extend((ef[1], ei[1]))
+            ez_t.extend((ef[2], ei[2]))
+            v_t.extend((vf, vi))
+        return (ex_t, ey_t, ez_t, v_t)
 
-        try:
-            e_out = [
-                _dec_to_float_checked(ex, "E_N_C"),
-                _dec_to_float_checked(ey, "E_N_C"),
-                _dec_to_float_checked(ez, "E_N_C"),
-            ]
-            v_out = _dec_to_float_checked(v_tot, "V_V")
-        except (OverflowError, ValueError) as exc:
-            return dict(
-                base,
-                region="physical_half_space",
-                E_N_C=None,
-                V_V=None,
-                status="numerical_error",
-                reason=str(exc),
-            )
+    try:
+        ex_f, ey_f, ez_f, v_f = _sum_terms_adaptive(_build_terms, "probe field/potential")
+    except ZeroDivisionError:
         return dict(
             base,
             region="physical_half_space",
-            E_N_C=e_out,
-            V_V=v_out,
-            status="ok",
+            E_N_C=None,
+            V_V=None,
+            status="domain_error",
+            reason="on_or_unresolved_near_free_charge",
         )
+    except (OverflowError, ValueError) as exc:
+        return dict(
+            base,
+            region="physical_half_space",
+            E_N_C=None,
+            V_V=None,
+            status="numerical_error",
+            reason=str(exc),
+        )
+
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 64
+            k_dec = _coulomb_k_dec()
+            e_out = [
+                _dec_to_float_checked(k_dec * _frac_to_dec(ex_f), "E_N_C"),
+                _dec_to_float_checked(k_dec * _frac_to_dec(ey_f), "E_N_C"),
+                _dec_to_float_checked(k_dec * _frac_to_dec(ez_f), "E_N_C"),
+            ]
+            v_out = _dec_to_float_checked(k_dec * _frac_to_dec(v_f), "V_V")
+    except (OverflowError, ValueError) as exc:
+        return dict(
+            base,
+            region="physical_half_space",
+            E_N_C=None,
+            V_V=None,
+            status="numerical_error",
+            reason=str(exc),
+        )
+    return dict(
+        base,
+        region="physical_half_space",
+        E_N_C=e_out,
+        V_V=v_out,
+        status="ok",
+    )
 
 
 def _evaluate_surface_probe(
@@ -250,52 +308,56 @@ def _evaluate_surface_probe(
     charges: list[tuple[FreePointCharge, tuple[Fraction, Fraction, Fraction]]],
 ) -> dict:
     p_frac = tuple(Fraction(x) for x in position_m)
-    with localcontext() as ctx:
-        ctx.prec = 64
-        s_dec = plane.signed_distance_dec(p_frac)
-        tol_plane = plane.plane_tolerance_dec(p_frac)
-        if abs(s_dec) > tol_plane:
-            raise ValueError(f"surface_probe {ident} does not lie on the conducting plane (signed distance {float(s_dec):.3g} m)")
+    s_dec = plane.signed_distance_dec(p_frac)
+    tol_plane = plane.plane_tolerance_dec(p_frac)
+    if abs(s_dec) > tol_plane:
+        raise ValueError(
+            f"surface_probe {ident} does not lie on the conducting plane (signed distance {float(s_dec):.3g} m)"
+        )
 
-        sigma_d = Decimal(0)
-        n_norm_d = _frac_to_dec(plane.normal_sq_frac).sqrt()
-        n_unit_d = tuple(_frac_to_dec(c) / n_norm_d for c in plane.normal_frac)
-        eps0_d = _frac_to_dec(Fraction(epsilon_0))
-
+    def _build_sigma_terms():
+        terms = []
         for ch, _ in charges:
             if ch.charge_C == 0.0:
                 continue
-            d_i = plane.signed_distance_dec(ch.position_frac)
+            d_i = plane.signed_distance_in_ctx(ch.position_frac)
             disp = tuple(pi - ri for pi, ri in zip(p_frac, ch.position_frac))
             r2 = sum(c * c for c in disp)
             r_d = _frac_to_dec(r2).sqrt()
             r3_d = r_d * _frac_to_dec(r2)
             q_d = _frac_to_dec(Fraction(ch.charge_C))
-            sigma_d -= (q_d * d_i) / (Decimal(2) * _PI_DEC * r3_d)
+            terms.append(-(q_d * d_i) / r3_d)
+        return (terms,)
 
-        en_d = sigma_d / eps0_d
-        e_vac_d = tuple(en_d * nu for nu in n_unit_d)
-        try:
+    try:
+        (sigma_unscaled_f,) = _sum_terms_adaptive(_build_sigma_terms, "sigma_C_per_m2")
+        with localcontext() as ctx:
+            ctx.prec = 64
+            sigma_d = _frac_to_dec(sigma_unscaled_f) / (Decimal(2) * _PI_DEC)
+            n_norm_d = _frac_to_dec(plane.normal_sq_frac).sqrt()
+            n_unit_d = tuple(_frac_to_dec(c) / n_norm_d for c in plane.normal_frac)
+            eps0_d = _frac_to_dec(Fraction(epsilon_0))
+            en_d = sigma_d / eps0_d
             sigma_out = _dec_to_float_checked(sigma_d, "sigma_C_per_m2")
-            e_vac_out = [_dec_to_float_checked(c, "E_vacuum_side_N_C") for c in e_vac_d]
-        except (OverflowError, ValueError) as exc:
-            return dict(
-                probe_id=ident,
-                position_m=list(position_m),
-                V_surface_V=0.0,
-                sigma_C_per_m2=None,
-                E_vacuum_side_N_C=None,
-                status="numerical_error",
-                reason=str(exc),
-            )
+            e_vac_out = [_dec_to_float_checked(en_d * nu, "E_vacuum_side_N_C") for nu in n_unit_d]
+    except (OverflowError, ValueError) as exc:
         return dict(
             probe_id=ident,
             position_m=list(position_m),
             V_surface_V=0.0,
-            sigma_C_per_m2=sigma_out,
-            E_vacuum_side_N_C=e_vac_out,
-            status="ok",
+            sigma_C_per_m2=None,
+            E_vacuum_side_N_C=None,
+            status="numerical_error",
+            reason=str(exc),
         )
+    return dict(
+        probe_id=ident,
+        position_m=list(position_m),
+        V_surface_V=0.0,
+        sigma_C_per_m2=sigma_out,
+        E_vacuum_side_N_C=e_vac_out,
+        status="ok",
+    )
 
 
 def _evaluate_charge_force(
@@ -304,80 +366,92 @@ def _evaluate_charge_force(
     charges: list[tuple[FreePointCharge, tuple[Fraction, Fraction, Fraction]]],
 ) -> dict:
     p_frac = target.position_frac
-    q_t = Fraction(target.charge_C)
-    with localcontext() as ctx:
-        ctx.prec = 64
-        q_t_d = _frac_to_dec(q_t)
-        k_dec = _coulomb_k_dec()
+    q_t_frac = Fraction(target.charge_C)
 
-        # Induced surface-charge force = sum over ALL mathematical images (including target's own image).
-        fi_x = fi_y = fi_z = Decimal(0)
+    def _build_force_terms():
+        q_t_d = _frac_to_dec(q_t_frac)
+        fi_x, fi_y, fi_z = [], [], []
+        ff_x, ff_y, ff_z = [], [], []
         for ch, img_frac in charges:
-            e_img, _ = _point_pair_contribution_dec(p_frac, img_frac, -ch.charge_C, k_dec)
-            fi_x += q_t_d * e_img[0]
-            fi_y += q_t_d * e_img[1]
-            fi_z += q_t_d * e_img[2]
-
-        # Force from other free charges (excluding self).
-        ff_x = ff_y = ff_z = Decimal(0)
+            e_img, _ = _unscaled_point_term_in_ctx(p_frac, img_frac, -ch.charge_C)
+            fi_x.append(q_t_d * e_img[0])
+            fi_y.append(q_t_d * e_img[1])
+            fi_z.append(q_t_d * e_img[2])
         for ch, _ in charges:
             if ch.id == target.id:
                 continue
-            try:
-                e_other, _ = _point_pair_contribution_dec(p_frac, ch.position_frac, ch.charge_C, k_dec)
-            except ZeroDivisionError:
-                return dict(
-                    id=ident,
-                    charge_id=target.id,
-                    position_m=list(target.position_m),
-                    charge_C=target.charge_C,
-                    induced_force_N=None,
-                    other_free_charges_force_N=None,
-                    total_force_N=None,
-                    status="domain_error",
-                    reason="coincident_or_unresolved_near_other_free_charge",
-                )
-            ff_x += q_t_d * e_other[0]
-            ff_y += q_t_d * e_other[1]
-            ff_z += q_t_d * e_other[2]
+            e_other, _ = _unscaled_point_term_in_ctx(p_frac, ch.position_frac, ch.charge_C)
+            ff_x.append(q_t_d * e_other[0])
+            ff_y.append(q_t_d * e_other[1])
+            ff_z.append(q_t_d * e_other[2])
+        return (fi_x, fi_y, fi_z, ff_x, ff_y, ff_z, fi_x + ff_x, fi_y + ff_y, fi_z + ff_z)
 
-        try:
-            f_ind = [_dec_to_float_checked(c, "induced_force_N") for c in (fi_x, fi_y, fi_z)]
-            f_free = [_dec_to_float_checked(c, "other_free_charges_force_N") for c in (ff_x, ff_y, ff_z)]
-            f_tot = [_dec_to_float_checked(c, "total_force_N") for c in (fi_x + ff_x, fi_y + ff_y, fi_z + ff_z)]
-        except (OverflowError, ValueError) as exc:
-            return dict(
-                id=ident,
-                charge_id=target.id,
-                position_m=list(target.position_m),
-                charge_C=target.charge_C,
-                induced_force_N=None,
-                other_free_charges_force_N=None,
-                total_force_N=None,
-                status="numerical_error",
-                reason=str(exc),
-            )
+    try:
+        sums = _sum_terms_adaptive(_build_force_terms, "charge force")
+    except ZeroDivisionError:
         return dict(
             id=ident,
             charge_id=target.id,
             position_m=list(target.position_m),
             charge_C=target.charge_C,
-            induced_force_N=f_ind,
-            other_free_charges_force_N=f_free,
-            total_force_N=f_tot,
-            status="ok",
+            induced_force_N=None,
+            other_free_charges_force_N=None,
+            total_force_N=None,
+            status="domain_error",
+            reason="coincident_or_unresolved_near_other_free_charge",
         )
+    except (OverflowError, ValueError) as exc:
+        return dict(
+            id=ident,
+            charge_id=target.id,
+            position_m=list(target.position_m),
+            charge_C=target.charge_C,
+            induced_force_N=None,
+            other_free_charges_force_N=None,
+            total_force_N=None,
+            status="numerical_error",
+            reason=str(exc),
+        )
+
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 64
+            k_dec = _coulomb_k_dec()
+            f_ind = [_dec_to_float_checked(k_dec * _frac_to_dec(c), "induced_force_N") for c in sums[0:3]]
+            f_free = [_dec_to_float_checked(k_dec * _frac_to_dec(c), "other_free_charges_force_N") for c in sums[3:6]]
+            f_tot = [_dec_to_float_checked(k_dec * _frac_to_dec(c), "total_force_N") for c in sums[6:9]]
+    except (OverflowError, ValueError) as exc:
+        return dict(
+            id=ident,
+            charge_id=target.id,
+            position_m=list(target.position_m),
+            charge_C=target.charge_C,
+            induced_force_N=None,
+            other_free_charges_force_N=None,
+            total_force_N=None,
+            status="numerical_error",
+            reason=str(exc),
+        )
+    return dict(
+        id=ident,
+        charge_id=target.id,
+        position_m=list(target.position_m),
+        charge_C=target.charge_C,
+        induced_force_N=f_ind,
+        other_free_charges_force_N=f_free,
+        total_force_N=f_tot,
+        status="ok",
+    )
 
 
 def _system_interaction_energy(
     charges: list[tuple[FreePointCharge, tuple[Fraction, Fraction, Fraction]]],
 ) -> tuple[float | None, str, str | None]:
     """Exact electrostatic assembly energy U = 1/2 sum_i q_i V_images(r_i) + sum_{i<j} k q_i q_j / r_ij."""
-    with localcontext() as ctx:
-        ctx.prec = 64
-        k_dec = _coulomb_k_dec()
-        u_img = Decimal(0)
-        u_free = Decimal(0)
+
+    def _build_energy_terms():
+        terms = []
+        half = Decimal("0.5")
         for i, (ci, _) in enumerate(charges):
             if ci.charge_C == 0.0:
                 continue
@@ -385,22 +459,27 @@ def _system_interaction_energy(
             for cj, img_j in charges:
                 if cj.charge_C == 0.0:
                     continue
-                _, v_img = _point_pair_contribution_dec(ci.position_frac, img_j, -cj.charge_C, k_dec)
-                u_img += Decimal("0.5") * qi_d * v_img
+                _, v_img = _unscaled_point_term_in_ctx(ci.position_frac, img_j, -cj.charge_C)
+                terms.append(half * qi_d * v_img)
             for j in range(i + 1, len(charges)):
                 cj, _ = charges[j]
                 if cj.charge_C == 0.0:
                     continue
-                try:
-                    _, v_pair = _point_pair_contribution_dec(ci.position_frac, cj.position_frac, cj.charge_C, k_dec)
-                except ZeroDivisionError:
-                    return None, "domain_error", "coincident_or_unresolved_free_charges"
-                u_free += qi_d * v_pair
-        try:
-            u_out = _dec_to_float_checked(u_img + u_free, "system_interaction_energy_J")
-        except (OverflowError, ValueError) as exc:
-            return None, "numerical_error", str(exc)
-        return u_out, "ok", None
+                _, v_pair = _unscaled_point_term_in_ctx(ci.position_frac, cj.position_frac, cj.charge_C)
+                terms.append(qi_d * v_pair)
+        return (terms,)
+
+    try:
+        (u_unscaled_f,) = _sum_terms_adaptive(_build_energy_terms, "system_interaction_energy_J")
+        with localcontext() as ctx:
+            ctx.prec = 64
+            k_dec = _coulomb_k_dec()
+            u_out = _dec_to_float_checked(k_dec * _frac_to_dec(u_unscaled_f), "system_interaction_energy_J")
+    except ZeroDivisionError:
+        return None, "domain_error", "coincident_or_unresolved_free_charges"
+    except (OverflowError, ValueError) as exc:
+        return None, "numerical_error", str(exc)
+    return u_out, "ok", None
 
 
 def _optional_records(model: dict, key: str):

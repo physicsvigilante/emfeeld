@@ -24,5 +24,5 @@ Model version 1 uses kind `grounded_conducting_plane` with:
 - **Half-space assembly energy:** `system_interaction_energy` computes
   $$U_{\text{system}} = \frac{1}{2}\sum_{i=1}^N q_i V_{\text{images}}(\mathbf{r}_i) + \sum_{1 \le i < j \le N} \frac{q_i q_j}{4\pi\varepsilon_0 |\mathbf{r}_i - \mathbf{r}_j|},$$
   retaining the exact half-space factor of $\tfrac{1}{2}$ on image interactions (for one charge $q$ at height $d$, $U = -\frac{q^2}{16\pi\varepsilon_0 d}$ and $\mathbf{F} = -\frac{q^2}{16\pi\varepsilon_0 d^2}\hat{\mathbf{n}}$).
-- **Exact arithmetic:** Plane reflections use exact rational `Fraction` arithmetic (no normal-vector rounding error even for non-unit oblique normals); square roots and superpositions use 64-digit `Decimal` arithmetic with overflow and 8-ULP subnormal precision-loss checks.
+- **Exact arithmetic:** Plane reflections use exact rational `Fraction` arithmetic (no normal-vector rounding error even for non-unit oblique normals); square roots and superpositions use adaptive-precision `Decimal` (64 to 720 digits) summed exactly in `Fraction` for order-independent cancellation safety, with overflow, unresolved-cancellation, and 8-ULP subnormal precision-loss checks.
 - **Exclusions:** Finite/curved/isolated/charged plates, dielectrics, moving charges, and general boundary-value problems are out of scope.
