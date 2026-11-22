@@ -86,26 +86,26 @@ def _canonical_loop_key(loop: CircularCurrentLoop) -> tuple:
     return (c_frac, r_frac, n_frac), 1
 
 
-def _algebraically_cancel_sources(active: list, axis: int) -> list:
+def _algebraically_cancel_sources(active_pairs: list[tuple], axis: int) -> list[tuple]:
     """Remove provably exact-zero source groups (coincident collinear loops and exact-zero uniforms)."""
-    loop_groups: dict[tuple, list[tuple[CircularCurrentLoop, int]]] = {}
-    uniforms: list[UniformMagneticField] = []
-    others = []
-    for src in active:
+    loop_groups: dict[tuple, list[tuple[CircularCurrentLoop, float, int]]] = {}
+    uniforms: list[tuple[UniformMagneticField, float]] = []
+    others: list[tuple] = []
+    for src, val in active_pairs:
         if isinstance(src, CircularCurrentLoop):
             key, sign = _canonical_loop_key(src)
-            loop_groups.setdefault(key, []).append((src, sign))
+            loop_groups.setdefault(key, []).append((src, val, sign))
         elif isinstance(src, UniformMagneticField):
-            uniforms.append(src)
+            uniforms.append((src, val))
         else:
-            others.append(src)
+            others.append((src, val))
     remaining = list(others)
     for items in loop_groups.values():
-        net_i = sum((Fraction(src.current_A) * sign for src, sign in items), Fraction(0))
+        net_i = sum((Fraction(src.current_A) * sign for src, _, sign in items), Fraction(0))
         if net_i != 0:
-            remaining.extend(src for src, _ in items)
+            remaining.extend((src, val) for src, val, _ in items)
     if uniforms:
-        net_u = sum((Fraction.from_float(u.B_T[axis]) for u in uniforms), Fraction(0))
+        net_u = sum((Fraction.from_float(u.B_T[axis]) for u, _ in uniforms), Fraction(0))
         if net_u != 0:
             remaining.extend(uniforms)
     return remaining
@@ -114,32 +114,41 @@ def _algebraically_cancel_sources(active: list, axis: int) -> list:
 def _refine_cancelled_loop_total(sources, position, exact_position, float_totals, vectors):
     """Refine cancelled multi-source magnetic totals involving CircularCurrentLoop."""
     axes_to_refine: dict[int, list] = {}
-    proven_zero_axes: set[int] = set()
+    reconstructed_axes: dict[int, float] = {}
     for axis, (tot, comp) in enumerate(zip(float_totals, zip(*vectors))):
         # Skip axes with no nonzero CircularCurrentLoop contribution BEFORE any magnitude math.
-        active = [src for (_, src), v in zip(sources, comp) if v != 0.0]
-        if not active or not any(isinstance(src, CircularCurrentLoop) for src in active):
+        active_pairs = [(src, v) for (_, src), v in zip(sources, comp) if v != 0.0]
+        if not active_pairs or not any(isinstance(src, CircularCurrentLoop) for src, _ in active_pairs):
             continue
-        mag_frac = sum((abs(Fraction.from_float(v)) for v in comp if v != 0.0), Fraction(0))
+        mag_frac = sum((abs(Fraction.from_float(v)) for _, v in active_pairs), Fraction(0))
         if abs(Fraction.from_float(tot)) * 2 >= mag_frac:
             continue
-        reduced = _algebraically_cancel_sources(active, axis)
+        reduced = _algebraically_cancel_sources(active_pairs, axis)
         if not reduced:
-            proven_zero_axes.add(axis)
+            reconstructed_axes[axis] = 0.0
             continue
-        if all(hasattr(src, "field_at_decimal") for src in reduced):
-            axes_to_refine[axis] = reduced
+        if len(reduced) == 1:
+            reconstructed_axes[axis] = reduced[0][1]
+            continue
+        surv_tot = _component_sum([v for _, v in reduced])
+        surv_mag = sum((abs(Fraction.from_float(v)) for _, v in reduced), Fraction(0))
+        if abs(Fraction.from_float(surv_tot)) * 2 >= surv_mag:
+            reconstructed_axes[axis] = surv_tot
+            continue
+        if all(hasattr(src, "field_at_decimal") for src, _ in reduced):
+            axes_to_refine[axis] = [src for src, _ in reduced]
         else:
-            # Non-decimal active source present: fail closed if float64 ULP amplification is material.
-            ulp_err = sum((Fraction.from_float(math.ulp(abs(v))) for v in comp if v != 0.0), Fraction(0))
-            if tot == 0.0 or ulp_err * 100_000_000 > abs(Fraction.from_float(tot)):
+            # Non-decimal surviving source present: evaluate ULP budget strictly over surviving sources.
+            ulp_err = sum((Fraction.from_float(math.ulp(abs(v))) for _, v in reduced), Fraction(0))
+            if surv_tot == 0.0 or ulp_err * 100_000_000 > abs(Fraction.from_float(surv_tot)):
                 raise ValueError("unresolved_total_field_cancellation")
-    if not axes_to_refine and not proven_zero_axes:
+            reconstructed_axes[axis] = surv_tot
+    if not axes_to_refine and not reconstructed_axes:
         return float_totals
 
     out = list(float_totals)
-    for ax in proven_zero_axes:
-        out[ax] = 0.0
+    for ax, val in reconstructed_axes.items():
+        out[ax] = val
     if not axes_to_refine:
         return out
 

@@ -405,6 +405,22 @@ def test_far_field_higher_order_dipole_null_and_two_loop_cancellation():
     assert rep_tiny_shift["status"] == "ok"
     assert math.isclose(rep_tiny_shift["probes"][0]["total_B_T"][2], -3.33216220317882e-252, rel_tol=1e-13)
 
+    # Round 5 P2: Two exactly cancelling loops must not contaminate the ULP budget of an
+    # independent weak straight wire; surviving wire field must report ok with exact value.
+    rep_cancel_plus_wire = evaluate_magnetic(json.dumps({
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {"id": "loop_a", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1.0, "current_A": 1.0},
+            {"id": "loop_b", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1.0, "current_A": -1.0},
+            {"id": "wire", "type": "infinite_straight_wire", "origin_m": [20.0, 0.0, 0.0], "axis_direction": [0.0, 1.0, 0.0], "current_A": 1e-6},
+        ],
+        "probes": [{"id": "origin", "position_m": [0.0, 0.0, 0.0]}],
+    }).encode("utf-8"))
+    assert rep_cancel_plus_wire["status"] == "ok"
+    b_wire_exp = mu_0 * 1e-6 / (2.0 * math.pi * 20.0)
+    assert math.isclose(rep_cancel_plus_wire["probes"][0]["total_B_T"][2], b_wire_exp, rel_tol=1e-13)
+
 
 def test_resolved_filament_gap_translation_invariance():
     # P2 #2: Translating both loop and probe by (0, 100000, 0) preserves the resolved x-gap (5e-10 m).
