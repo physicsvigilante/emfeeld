@@ -1,0 +1,51 @@
+{
+  "model_version": 1,
+  "kind": "conducting_sphere",
+  "sphere": {
+    "center_m": [0.0, 0.0, 0.0],
+    "radius_m": 1.0,
+    "boundary": "isolated_neutral"
+  },
+  "free_charges": [
+    {
+      "id": "q_plus",
+      "position_m": [2.0, 0.0, 0.0],
+      "charge_C": 2e-6
+    },
+    {
+      "id": "q_minus",
+      "position_m": [0.0, 3.0, 0.0],
+      "charge_C": -1e-6
+    }
+  ],
+  "probes": [
+    {
+      "id": "exterior_mid",
+      "position_m": [1.5, 1.5, 0.0]
+    },
+    {
+      "id": "inside_conductor",
+      "position_m": [0.25, -0.25, 0.0]
+    }
+  ],
+  "surface_probes": [
+    {
+      "id": "near_q_plus",
+      "position_m": [1.0, 0.0, 0.0]
+    },
+    {
+      "id": "far_pole",
+      "position_m": [-1.0, 0.0, 0.0]
+    }
+  ],
+  "charge_force_observations": [
+    {
+      "id": "force_on_q_plus",
+      "charge_id": "q_plus"
+    },
+    {
+      "id": "force_on_q_minus",
+      "charge_id": "q_minus"
+    }
+  ]
+}
