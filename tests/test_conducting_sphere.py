@@ -492,6 +492,54 @@ def test_domain_errors_and_schema_refusals():
     assert rep["system_interaction_energy"]["status"] == "domain_error"
 
 
+def test_shifted_microsphere_surface_probe_membership_guard():
+    # Shifted microsphere: conservative exclusion tolerance (64*ulp*|center| ~ 2.84e-10 m)
+    # must NOT certify physically exterior (1.25 R), interior (0.75 R), or uncertifiable
+    # float64-rounded points as valid surface_probes, while exact on-surface points pass.
+    base = {
+        "model_version": 1,
+        "kind": "conducting_sphere",
+        "sphere": {
+            "center_m": [10000.0, 0.0, 0.0],
+            "radius_m": 1e-9,
+            "boundary": "isolated_charged",
+            "net_charge_C": 1e-18,
+        },
+        "free_charges": [{"id": "z", "position_m": [10001.0, 0.0, 0.0], "charge_C": 0.0}],
+    }
+    for bad_pos in (
+        [10000.00000000125, 0.0, 0.0],  # ~1.25 R exterior
+        [10000.00000000075, 0.0, 0.0],  # ~0.75 R interior
+        [10000.000000001, 0.0, 0.0],    # ~5e-4 R float64 rounding (uncertifiable)
+    ):
+        with pytest.raises(ValueError, match="does not lie on the conducting sphere"):
+            _eval(dict(base, surface_probes=[{"id": "off", "position_m": bad_pos}]))
+
+    # Exact representable on-surface point on the shifted microsphere passes cleanly.
+    ok_rep = _eval(dict(base, surface_probes=[{"id": "on_y", "position_m": [10000.0, 1e-9, 0.0]}]))
+    assert ok_rep["status"] == "ok"
+    sig_exp = 1e-18 / (4.0 * math.pi * (1e-9) ** 2)
+    assert math.isclose(ok_rep["surface_probes"][0]["sigma_C_per_m2"], sig_exp, rel_tol=1e-13)
+    assert math.isclose(ok_rep["surface_probes"][0]["E_vacuum_side_N_C"][1], sig_exp / epsilon_0, rel_tol=1e-13)
+
+    # Moderately translated small sphere where float64 roundoff is well within 1e-9 * R passes.
+    mod_rep = _eval({
+        "model_version": 1,
+        "kind": "conducting_sphere",
+        "sphere": {
+            "center_m": [1000.0, 0.0, 0.0],
+            "radius_m": 1e-3,
+            "boundary": "isolated_charged",
+            "net_charge_C": 1e-12,
+        },
+        "free_charges": [{"id": "z", "position_m": [1001.0, 0.0, 0.0], "charge_C": 0.0}],
+        "surface_probes": [{"id": "on_x", "position_m": [1000.001, 0.0, 0.0]}],
+    })
+    assert mod_rep["status"] == "ok"
+    sig_mod = 1e-12 / (4.0 * math.pi * (1e-3) ** 2)
+    assert math.isclose(mod_rep["surface_probes"][0]["sigma_C_per_m2"], sig_mod, rel_tol=1e-13)
+
+
 def test_example_cli_capabilities_and_fresh_output(tmp_path: Path):
     caps = get_capabilities()
     assert "conducting_sphere" in caps["commands"]

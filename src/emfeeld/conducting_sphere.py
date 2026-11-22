@@ -50,6 +50,7 @@ from .wire_magnetism import _float_token, _no_duplicate_pairs, _number, _vec
 MODEL_VERSION = 1
 KIND = "conducting_sphere"
 BOUNDARIES = ("grounded", "isolated_neutral", "isolated_charged")
+_SURFACE_MEMBERSHIP_REL_TOL = Decimal("1e-9")
 
 ASSUMPTIONS = (
     "ideal conducting sphere with prescribed static free point charges strictly outside the sphere "
@@ -131,6 +132,7 @@ class ConductingSphere:
             return r2, r_dec - Decimal.from_float(self.radius_m)
 
     def surface_tolerance_dec(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
+        """Conservative near-surface exclusion tolerance for general probes and free charges."""
         p_norm = math.hypot(*(float(x) for x in point_frac))
         c_norm = math.hypot(*self.center_m)
         with localcontext() as ctx:
@@ -140,6 +142,18 @@ class ConductingSphere:
                 + Decimal.from_float(c_norm)
                 + Decimal.from_float(self.radius_m)
             )
+
+    def surface_membership_tolerance_dec(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
+        """Stricter affirmative r = R membership tolerance for dedicated surface_probes.
+
+        Bounded by both global coordinate roundoff and a small fraction of radius_m so
+        translated small spheres cannot certify physically interior/exterior points as on r = R.
+        """
+        excl_tol = self.surface_tolerance_dec(point_frac)
+        with localcontext() as ctx:
+            ctx.prec = 64
+            rel_cap = _SURFACE_MEMBERSHIP_REL_TOL * Decimal.from_float(self.radius_m)
+        return min(excl_tol, rel_cap)
 
     def kelvin_image_position_frac(
         self,
@@ -332,8 +346,8 @@ def _evaluate_surface_probe(
 ) -> dict:
     p_frac = tuple(Fraction(x) for x in position_m)
     r2_p, s_dec = sphere.signed_radial_distance_dec(p_frac)
-    tol_sphere = sphere.surface_tolerance_dec(p_frac)
-    if abs(s_dec) > tol_sphere:
+    tol_member = sphere.surface_membership_tolerance_dec(p_frac)
+    if abs(s_dec) > tol_member:
         raise ValueError(
             f"surface_probe {ident} does not lie on the conducting sphere (radial offset {float(s_dec):.3g} m)"
         )
