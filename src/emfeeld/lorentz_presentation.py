@@ -38,8 +38,8 @@ class TrajectoryVisual:
     velocities_m_s: np.ndarray
     kinetic_J: np.ndarray
     potential_J: np.ndarray
-    max_speed_over_c: float
-    normalized_energy_drift: float
+    max_speed_over_c: float | None
+    normalized_energy_drift: float | None
     color: str
     marker_radius_m: float
 
@@ -119,25 +119,36 @@ def parse_strict_json(raw: bytes) -> dict:
 
 def _finite_number(value, name: str) -> float:
     if type(value) not in (int, float):
-        raise ValueError(f"{name} must be a finite number")
-    v = float(value)
+        raise ValueError(f"{name} must be a finite JSON number")
+    try:
+        v = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{name} must fit a finite float64 value") from exc
     if not math.isfinite(v):
         raise ValueError(f"{name} must be finite")
     return v
 
 
+def _optional_finite_number(value, name: str) -> float | None:
+    if value is None:
+        return None
+    return _finite_number(value, name)
+
+
 def _finite_array(value, shape_tail, name: str) -> np.ndarray:
-    if not isinstance(value, list) or not value:
+    if type(value) is not list or not value:
         raise ValueError(f"{name} must be a nonempty array")
-    arr = np.asarray(value, dtype=float)
     if shape_tail is None:
-        if arr.ndim != 1:
-            raise ValueError(f"{name} must be a 1D array")
+        cleaned = [_finite_number(item, f"{name}[{i}]") for i, item in enumerate(value)]
+        arr = np.asarray(cleaned, dtype=float)
     else:
-        if arr.ndim != 2 or arr.shape[1] != shape_tail:
-            raise ValueError(f"{name} must have shape (N, {shape_tail})")
-    if not np.isfinite(arr).all():
-        raise ValueError(f"{name} contains nonfinite values")
+        cleaned = []
+        for i, row in enumerate(value):
+            if type(row) is not list or len(row) != shape_tail:
+                raise ValueError(f"{name}[{i}] must be a length-{shape_tail} array")
+            cleaned.append([_finite_number(c, f"{name}[{i}][{j}]") for j, c in enumerate(row)])
+        arr = np.asarray(cleaned, dtype=float)
+    arr.flags.writeable = False
     return arr
 
 
@@ -154,6 +165,12 @@ def _req_vec3(rec, key):
     if type(val) not in (list, tuple) or len(val) != 3:
         raise ValueError(f"{key} must be a three-vector")
     return tuple(_finite_number(c, key) for c in val)
+
+
+def _opt_vec3(rec, key, default: tuple[float, float, float]):
+    if key not in rec:
+        return default
+    return _req_vec3(rec, key)
 
 
 def _extract_sources(source_model: dict | None) -> tuple[SchematicSource, ...]:
@@ -215,15 +232,17 @@ def _extract_sources(source_model: dict | None) -> tuple[SchematicSource, ...]:
                 )
             )
         elif kind == "point":
-            origin = _req_vec3(rec, "center_m")
+            origin = _opt_vec3(rec, "center_m", (0.0, 0.0, 0.0))
             out.append(SchematicSource(domain="electric", id=ident, kind=kind, origin_m=origin))
-        elif kind == "sphere":
-            origin = _req_vec3(rec, "center_m")
+        elif kind == "solid_sphere":
+            origin = _opt_vec3(rec, "center_m", (0.0, 0.0, 0.0))
             radius = _finite_number(rec.get("radius_m"), "radius_m")
+            if radius <= 0:
+                raise ValueError("solid_sphere radius_m must be positive")
             out.append(SchematicSource(domain="electric", id=ident, kind=kind, origin_m=origin, radius_m=radius))
         elif kind == "line":
-            origin = _req_vec3(rec, "center_m")
-            direction, _ = _normalize(_req_vec3(rec, "direction"))
+            origin = _opt_vec3(rec, "center_m", (0.0, 0.0, 0.0))
+            direction, _ = _normalize(_opt_vec3(rec, "direction", (0.0, 0.0, 1.0)))
             out.append(
                 SchematicSource(domain="electric", id=ident, kind=kind, origin_m=origin, direction=direction)
             )
@@ -328,8 +347,8 @@ def prepare_from_report(
         if mass_kg <= 0:
             raise ValueError(f"{ident}.mass_kg must be positive")
         charge_C = _finite_number(row.get("charge_C"), f"{ident}.charge_C")
-        max_beta = _finite_number(row.get("max_speed_over_c", 0.0), f"{ident}.max_speed_over_c")
-        norm_drift = _finite_number(row.get("normalized_energy_drift", 0.0), f"{ident}.normalized_energy_drift")
+        max_beta = _optional_finite_number(row.get("max_speed_over_c"), f"{ident}.max_speed_over_c")
+        norm_drift = _optional_finite_number(row.get("normalized_energy_drift"), f"{ident}.normalized_energy_drift")
         parsed_ok.append((ident, mass_kg, charge_C, pos, vel, kin, pot, max_beta, norm_drift))
 
     bounds_m, span = _compute_bounds([item[3] for item in parsed_ok])

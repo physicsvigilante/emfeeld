@@ -127,3 +127,90 @@ def test_screenshot_safety_refuses_existing_or_input_overwrite(tmp_path):
 
 def test_capabilities_lists_lorentz_view():
     assert "lorentz_view" in get_capabilities()["commands"]
+
+
+def test_optional_electric_source_defaults_and_solid_sphere_cue(tmp_path):
+    """Regressions for PR #76 Findings 1 & 2: omitted center_m/direction defaults + solid_sphere."""
+    model = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {"id": "b_uni", "type": "uniform_magnetic_field", "B_T": [0, 0, 0.5]},
+        ],
+        "electric_sources": [
+            {"id": "pt_default", "type": "point", "charge_C": 1e-12},
+            {"id": "line_default", "type": "line", "charge_per_m_C_m": 1e-12, "reference_radius_m": 1.0},
+            {"id": "ball_default", "type": "solid_sphere", "charge_C": 1e-12, "radius_m": 0.4},
+        ],
+        "particles": [
+            {"id": "probe_q", "mass_kg": 1e-6, "charge_C": 1e-6, "position_m": [2.0, 0.0, 0.0], "velocity_m_s": [0.0, 1.0, 0.0]},
+        ],
+        "time": {"duration_s": 0.5, "samples": 11},
+    }
+    model_path = tmp_path / "defaults_model.json"
+    raw = json.dumps(model).encode()
+    model_path.write_bytes(raw)
+
+    # Live model load
+    live_pres = load_presentation_for_cli(model_path)
+    by_id = {s.id: s for s in live_pres.sources}
+    assert by_id["pt_default"].kind == "point"
+    assert by_id["pt_default"].origin_m == (0.0, 0.0, 0.0)
+    assert by_id["line_default"].kind == "line"
+    assert by_id["line_default"].origin_m == (0.0, 0.0, 0.0)
+    assert by_id["line_default"].direction == (0.0, 0.0, 1.0)
+    assert by_id["ball_default"].kind == "solid_sphere"
+    assert by_id["ball_default"].origin_m == (0.0, 0.0, 0.0)
+    assert by_id["ball_default"].radius_m == 0.4
+
+    # Recorded report + --model load
+    report_path, _ = _saved_report(tmp_path, model_bytes=raw)
+    rec_pres = load_recorded_report(report_path, model_path=model_path)
+    assert {s.id: s for s in rec_pres.sources} == by_id
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda r: r["trajectories"][0]["position_m"][0].__setitem__(0, "5"),
+        lambda r: r["trajectories"][0]["position_m"][0].__setitem__(1, True),
+        lambda r: r["trajectories"][0]["time_s"].__setitem__(1, "0.5"),
+        lambda r: r["trajectories"][0]["kinetic_J"].__setitem__(0, True),
+        lambda r: r["trajectories"][0]["potential_J"].__setitem__(0, 10**400),
+    ],
+)
+def test_strict_array_validation_rejects_coerced_or_overflowing_elements(tmp_path, mutator):
+    """Regression for PR #76 Finding 3: reject strings, booleans and float64-overflowing ints."""
+    _, ok_report = _saved_report(tmp_path)
+    bad = json.loads(json.dumps(ok_report))
+    mutator(bad)
+    with pytest.raises(ValueError):
+        prepare_from_report(bad)
+
+
+def test_missing_energy_drift_displays_unavailable_not_zero(tmp_path):
+    """Regression for PR #76 Finding 4: absent normalized_energy_drift is None / 'unavailable'."""
+    from emfeeld.lorentz_view import _format_hud
+
+    _, ok_report = _saved_report(tmp_path)
+    stripped = json.loads(json.dumps(ok_report))
+    for row in stripped["trajectories"]:
+        row.pop("normalized_energy_drift", None)
+        row.pop("max_speed_over_c", None)
+
+    pres = prepare_from_report(stripped)
+    assert pres.trajectories[0].normalized_energy_drift is None
+    assert pres.trajectories[0].max_speed_over_c is None
+    hud = _format_hud(pres, pres.frame(0), "Paused")
+    assert "drift = unavailable" in hud
+    assert "drift = 0.00e+00" not in hud
+
+
+def test_prepared_arrays_are_read_only(tmp_path):
+    """Non-blocking immutability check: prepared NumPy arrays cannot be mutated in-place."""
+    _, ok_report = _saved_report(tmp_path)
+    pres = prepare_from_report(ok_report)
+    assert pres.time_s.flags.writeable is False
+    assert pres.trajectories[0].positions_m.flags.writeable is False
+    with pytest.raises(ValueError):
+        pres.trajectories[0].positions_m[0, 0] = 999.0

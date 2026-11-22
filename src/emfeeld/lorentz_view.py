@@ -56,10 +56,13 @@ def _format_hud(presentation: LorentzPresentation, frame, status_text: str) -> s
         frame.potential_J,
     ):
         cname = _COLOR_NAMES.get(tr.color, tr.color)
+        drift_str = (
+            "unavailable" if tr.normalized_energy_drift is None else f"{tr.normalized_energy_drift:.2e}"
+        )
         lines.append(
             f"  [{cname}] {tr.id} (q={_nz(tr.charge_C):.3g} C, m={tr.mass_kg:.3g} kg)\n"
             f"    r = ({_nz(pos[0]):.4g}, {_nz(pos[1]):.4g}, {_nz(pos[2]):.4g}) m,  speed = {_nz(spd):.4g} m/s\n"
-            f"    K = {_nz(kin):.4g} J,  U_elec = {_nz(pot):.4g} J,  drift = {tr.normalized_energy_drift:.2e}"
+            f"    K = {_nz(kin):.4g} J,  U_elec = {_nz(pot):.4g} J,  drift = {drift_str}"
         )
     if presentation.failed_trajectories:
         lines.append("")
@@ -162,7 +165,7 @@ def render_lorentz_pyvista(
                 render_points_as_spheres=True,
                 show_scalar_bar=False,
             )
-        elif src.domain == "electric" and src.kind == "sphere" and src.origin_m is not None and src.radius_m:
+        elif src.domain == "electric" and src.kind == "solid_sphere" and src.origin_m is not None and src.radius_m:
             plot.add_mesh(
                 pv.Sphere(radius=src.radius_m, center=src.origin_m),
                 opacity=0.18,

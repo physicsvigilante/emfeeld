@@ -65,3 +65,27 @@ def test_real_pyvista_offscreen_recorded_playback_and_screenshot(tmp_path, monke
     shot = tmp_path / "lorentz_crossed.png"
     assert main([str(report_path), "--model", str(EXAMPLE), "--screenshot", str(shot)]) == 0
     assert shot.exists() and shot.stat().st_size > 1000
+
+
+def test_real_pyvista_renders_solid_sphere_and_default_electric_sources(tmp_path):
+    model = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {"id": "b_uni", "type": "uniform_magnetic_field", "B_T": [0, 0, 0.5]},
+        ],
+        "electric_sources": [
+            {"id": "pt_default", "type": "point", "charge_C": 1e-12},
+            {"id": "line_default", "type": "line", "charge_per_m_C_m": 1e-12, "reference_radius_m": 1.0},
+            {"id": "ball_default", "type": "solid_sphere", "charge_C": 1e-12, "radius_m": 0.4},
+        ],
+        "particles": [
+            {"id": "probe_q", "mass_kg": 1e-6, "charge_C": 1e-6, "position_m": [2.0, 0.0, 0.0], "velocity_m_s": [0.0, 1.0, 0.0]},
+        ],
+        "time": {"duration_s": 0.5, "samples": 11},
+    }
+    model_path = tmp_path / "electric_defaults.json"
+    model_path.write_text(json.dumps(model), encoding="utf-8")
+    shot = tmp_path / "electric_defaults.png"
+    assert main([str(model_path), "--screenshot", str(shot)]) == 0
+    assert shot.exists() and shot.stat().st_size > 1000
