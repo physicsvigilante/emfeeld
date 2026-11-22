@@ -341,3 +341,65 @@ def test_cancellation_safe_and_permutation_invariant_across_field_surface_force_
         })
         u_vals.append(rep["system_interaction_energy"]["value_J"])
     assert len(set(u_vals)) == 1
+
+
+def test_four_charge_geometric_near_cancellation_beyond_160_digits():
+    """Regression for PR #78 Round 2 P2: quadratic delta=1e-90 perturbation (~1e-180 residual)
+    must not falsely return 0.0 at 160 digits; matches independent 400-digit Decimal reference."""
+    from decimal import Decimal, localcontext
+    from fractions import Fraction
+
+    delta = 1e-90
+    q = 1e-9
+    model = {
+        "model_version": 1,
+        "kind": "grounded_conducting_plane",
+        "plane": {"origin_m": [0, 0, 0], "normal": [0, 0, 1]},
+        "free_charges": [
+            {"id": "a", "position_m": [1, delta, 1], "charge_C": q},
+            {"id": "b", "position_m": [-1, -delta, 1], "charge_C": q},
+            {"id": "c", "position_m": [0, 1, 1], "charge_C": -q},
+            {"id": "d", "position_m": [0, -1, 1], "charge_C": -q},
+        ],
+        "probes": [{"id": "p", "position_m": [0, 0, 2]}],
+        "surface_probes": [{"id": "s", "position_m": [0, 0, 0]}],
+    }
+    rep = run(model)
+    assert rep["status"] == "ok"
+
+    # Independent 400-digit analytic reference using exact binary64 Fraction inputs
+    pi_64 = Decimal("3.1415926535897932384626433832795028841971693993751058209749445923")
+    with localcontext() as ctx:
+        ctx.prec = 400
+        d2_f = Fraction(delta) ** 2
+        d2 = Decimal(d2_f.numerator) / Decimal(d2_f.denominator)
+        q_f = Fraction(q)
+        q_d = Decimal(q_f.numerator) / Decimal(q_f.denominator)
+        eps_f = Fraction(epsilon_0)
+        eps_d = Decimal(eps_f.numerator) / Decimal(eps_f.denominator)
+        k_d = Decimal(1) / (Decimal(4) * pi_64 * eps_d)
+
+        # At p=(0,0,2): free r^2 = 2 + d^2 (a,b) vs 2 (c,d); image r^2 = 10 + d^2 (a,b) vs 10 (c,d)
+        r_f1 = (Decimal(2) + d2).sqrt()
+        r_f0 = Decimal(2).sqrt()
+        r_i1 = (Decimal(10) + d2).sqrt()
+        r_i0 = Decimal(10).sqrt()
+        # Two charges each for (+q) and (-q)
+        v_ref = float(Decimal(2) * k_d * q_d * ((Decimal(1) / r_f1 - Decimal(1) / r_f0) - (Decimal(1) / r_i1 - Decimal(1) / r_i0)))
+        ez_ref = float(
+            Decimal(2) * k_d * q_d * (
+                (Decimal(1) / (r_f1**3) - Decimal(1) / (r_f0**3))
+                - Decimal(3) * (Decimal(1) / (r_i1**3) - Decimal(1) / (r_i0**3))
+            )
+        )
+        # Surface sigma at s=(0,0,0): r^2 = 2 + d^2 (a,b) vs 2 (c,d), height = 1
+        sig_ref = float(-Decimal(2) * q_d * (Decimal(1) / (r_f1**3) - Decimal(1) / (r_f0**3)) / (Decimal(2) * pi_64))
+
+    probe = rep["probes"][0]
+    surf = rep["surface_probes"][0]
+    assert probe["E_N_C"][2] == pytest.approx(ez_ref, rel=1e-13, abs=0)
+    assert probe["V_V"] == pytest.approx(v_ref, rel=1e-13, abs=0)
+    assert surf["sigma_C_per_m2"] == pytest.approx(sig_ref, rel=1e-13, abs=0)
+    assert probe["E_N_C"][2] != 0.0 and probe["V_V"] != 0.0 and surf["sigma_C_per_m2"] != 0.0
+    # Exact symmetry in x and y still proves exact zero without false error
+    assert probe["E_N_C"][0] == 0.0 and probe["E_N_C"][1] == 0.0

@@ -66,45 +66,76 @@ def _dec_to_float_checked(comp_d: Decimal, label: str) -> float:
     return val
 
 
-def _sum_terms_adaptive(term_builder, label: str) -> tuple[Fraction, ...]:
-    """Order-independent exact-Fraction sum over adaptive-precision Decimal terms.
+def _exact_sqrt_ratio(r_new: Fraction, r_base: Fraction) -> Fraction | None:
+    """Return exact rational sqrt(r_new / r_base) if r_new / r_base is a rational square."""
+    ratio = r_new / r_base
+    sn = math.isqrt(ratio.numerator)
+    if sn * sn != ratio.numerator:
+        return None
+    sd = math.isqrt(ratio.denominator)
+    if sd * sd != ratio.denominator:
+        return None
+    return Fraction(sn, sd)
 
-    `term_builder()` is called inside a `localcontext(prec=prec)` block and must
-    return a tuple of lists of unscaled Decimal terms (one list per output scalar).
-    Each list is summed exactly in Fraction; if cancellation consumes more than
-    `prec - _GUARD_DIGITS` digits (or produces exact zero from nonzero terms at the
-    lowest precision), precision escalates through `_ADAPTIVE_PRECS`. If a nonzero
-    aggregate remains unresolved at max precision, raises ValueError.
+
+def _reduce_sqrt_classes(terms: list[tuple[Fraction, Fraction]]) -> list[tuple[Fraction, Fraction]]:
+    """Combine exact rational-square equivalence classes for sum_i c_i / sqrt(R_i).
+
+    By Besicovitch's theorem on linear independence of square roots of rationals,
+    the exact sum vanishes if and only if every equivalence class (modulo Q*^2)
+    sums to exact Fraction(0).
     """
-    last_totals: tuple[Fraction, ...] = ()
+    classes: list[list[Fraction]] = []  # [base_R, total_c]
+    for coeff, rad_sq in terms:
+        if coeff == 0:
+            continue
+        matched = False
+        for entry in classes:
+            scale = _exact_sqrt_ratio(rad_sq, entry[0])
+            if scale is not None:
+                entry[1] += coeff / scale
+                matched = True
+                break
+        if not matched:
+            classes.append([rad_sq, coeff])
+    return [(base_r, total_c) for base_r, total_c in classes if total_c != 0]
+
+
+def _sum_sqrt_terms_exact(
+    term_lists: tuple[list[tuple[Fraction, Fraction]], ...],
+    label: str,
+) -> tuple[Fraction, ...]:
+    """Order-independent exact-class + adaptive-Decimal sum of c / sqrt(R) terms.
+
+    Exact algebraic cancellation is proven via rational-square equivalence classes
+    before any Decimal rounding. Any non-empty reduced sum is strictly nonzero,
+    so a rounded zero is never accepted; precision escalates through
+    `_ADAPTIVE_PRECS` until >= `_GUARD_DIGITS` significant digits are resolved,
+    otherwise raises ValueError.
+    """
+    reduced_lists = [_reduce_sqrt_classes(terms) for terms in term_lists]
+    results: list[Fraction | None] = [Fraction(0) if not red else None for red in reduced_lists]
+    if all(r is not None for r in results):
+        return tuple(results)  # type: ignore[arg-type]
+
     for prec in _ADAPTIVE_PRECS:
+        scale_factor = 10 ** (prec - _GUARD_DIGITS)
         with localcontext() as ctx:
             ctx.prec = prec
-            term_lists = term_builder()
-        totals: list[Fraction] = []
-        resolved = True
-        scale_factor = 10 ** (prec - _GUARD_DIGITS)
-        for terms in term_lists:
-            total = Fraction(0)
-            mag = Fraction(0)
-            for t in terms:
-                if t != 0:
-                    ft = Fraction(t)
+            for idx, red in enumerate(reduced_lists):
+                if results[idx] is not None:
+                    continue
+                total = Fraction(0)
+                mag = Fraction(0)
+                for base_r, total_c in red:
+                    t_dec = _frac_to_dec(total_c) / _frac_to_dec(base_r).sqrt()
+                    ft = Fraction(t_dec)
                     total += ft
                     mag += abs(ft)
-            totals.append(total)
-            if mag == 0:
-                continue
-            if total == 0:
-                # Re-check exact cancellation once at 160 digits to guard against
-                # 64-digit rounding of distinct irrational terms.
-                if prec < 160:
-                    resolved = False
-            elif abs(total) * scale_factor < mag:
-                resolved = False
-        last_totals = tuple(totals)
-        if resolved:
-            return last_totals
+                if total != 0 and abs(total) * scale_factor >= mag:
+                    results[idx] = total
+        if all(r is not None for r in results):
+            return tuple(results)  # type: ignore[arg-type]
     raise ValueError(f"unresolved cancellation in {label}")
 
 
@@ -144,25 +175,24 @@ class GroundedPlane:
             norm_d = _frac_to_dec(self.normal_sq_frac).sqrt()
             return tuple(float(_frac_to_dec(c) / norm_d) for c in self.normal_frac)
 
-    def signed_distance_in_ctx(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
-        """Signed perpendicular distance s = (p - p0) . n_hat using active Decimal context."""
+    def signed_dot_frac(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Fraction:
+        """Exact rational (p - p0) . n_raw."""
         o = self.origin_frac
         n = self.normal_frac
-        dot = sum((pi - oi) * ni for pi, oi, ni in zip(point_frac, o, n))
-        return _frac_to_dec(dot) / _frac_to_dec(self.normal_sq_frac).sqrt()
+        return sum((pi - oi) * ni for pi, oi, ni in zip(point_frac, o, n))
 
     def signed_distance_dec(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
         """Signed perpendicular distance s = (p - p0) . n_hat in 64-digit Decimal."""
+        dot = self.signed_dot_frac(point_frac)
         with localcontext() as ctx:
             ctx.prec = 64
-            return self.signed_distance_in_ctx(point_frac)
+            return _frac_to_dec(dot) / _frac_to_dec(self.normal_sq_frac).sqrt()
 
     def reflect_frac(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> tuple[Fraction, Fraction, Fraction]:
         """Exact rational mirror reflection across the plane: r' = r - 2 ((r-p0).n / |n|^2) n."""
-        o = self.origin_frac
         n = self.normal_frac
         n_sq = self.normal_sq_frac
-        dot = sum((pi - oi) * ni for pi, oi, ni in zip(point_frac, o, n))
+        dot = self.signed_dot_frac(point_frac)
         factor = (2 * dot) / n_sq
         return tuple(pi - factor * ni for pi, ni in zip(point_frac, n))
 
@@ -189,27 +219,29 @@ def _coulomb_k_dec() -> Decimal:
     return Decimal(1) / (Decimal(4) * _PI_DEC * _frac_to_dec(Fraction(epsilon_0)))
 
 
-def _unscaled_point_term_in_ctx(
+def _unscaled_point_term_exact(
     target_frac: tuple[Fraction, Fraction, Fraction],
     src_frac: tuple[Fraction, Fraction, Fraction],
     charge_C: float,
 ):
-    """Return unscaled (q * disp / r^3, q / r) in active Decimal context (no k_e factor)."""
+    """Return exact algebraic (c, R) pairs for unscaled (E_x, E_y, E_z, V) = c / sqrt(R)."""
     if charge_C == 0.0:
-        return (Decimal(0), Decimal(0), Decimal(0)), Decimal(0)
+        zero = (Fraction(0), Fraction(1))
+        return (zero, zero, zero), zero
     disp = tuple(ti - si for ti, si in zip(target_frac, src_frac))
     r2 = sum(d * d for d in disp)
     t_norm = math.hypot(*(float(x) for x in target_frac))
     s_norm = math.hypot(*(float(x) for x in src_frac))
-    tol = _RES_DEC * (Decimal.from_float(t_norm) + Decimal.from_float(s_norm))
-    r_d = _frac_to_dec(r2).sqrt()
+    with localcontext() as ctx:
+        ctx.prec = 64
+        tol = _RES_DEC * (Decimal.from_float(t_norm) + Decimal.from_float(s_norm))
+        r_d = _frac_to_dec(r2).sqrt()
     if r_d <= tol:
         raise ZeroDivisionError("on_or_unresolved_near_free_charge")
-    q_d = _frac_to_dec(Fraction(charge_C))
-    v_term = q_d / r_d
-    e_coeff = v_term / _frac_to_dec(r2)
-    e_vec = tuple(e_coeff * _frac_to_dec(d) for d in disp)
-    return e_vec, v_term
+    q = Fraction(charge_C)
+    e_pairs = tuple((q * d / r2, r2) for d in disp)
+    v_pair = (q, r2)
+    return e_pairs, v_pair
 
 
 def _evaluate_field_probe(
@@ -241,19 +273,19 @@ def _evaluate_field_probe(
             reason="on_or_unresolved_near_conducting_plane",
         )
 
-    def _build_terms():
-        ex_t, ey_t, ez_t, v_t = [], [], [], []
+    ex_t: list[tuple[Fraction, Fraction]] = []
+    ey_t: list[tuple[Fraction, Fraction]] = []
+    ez_t: list[tuple[Fraction, Fraction]] = []
+    v_t: list[tuple[Fraction, Fraction]] = []
+    try:
         for ch, img_frac in charges:
-            ef, vf = _unscaled_point_term_in_ctx(p_frac, ch.position_frac, ch.charge_C)
-            ei, vi = _unscaled_point_term_in_ctx(p_frac, img_frac, -ch.charge_C)
+            ef, vf = _unscaled_point_term_exact(p_frac, ch.position_frac, ch.charge_C)
+            ei, vi = _unscaled_point_term_exact(p_frac, img_frac, -ch.charge_C)
             ex_t.extend((ef[0], ei[0]))
             ey_t.extend((ef[1], ei[1]))
             ez_t.extend((ef[2], ei[2]))
             v_t.extend((vf, vi))
-        return (ex_t, ey_t, ez_t, v_t)
-
-    try:
-        ex_f, ey_f, ez_f, v_f = _sum_terms_adaptive(_build_terms, "probe field/potential")
+        ex_f, ey_f, ez_f, v_f = _sum_sqrt_terms_exact((ex_t, ey_t, ez_t, v_t), "probe field/potential")
     except ZeroDivisionError:
         return dict(
             base,
@@ -315,26 +347,23 @@ def _evaluate_surface_probe(
             f"surface_probe {ident} does not lie on the conducting plane (signed distance {float(s_dec):.3g} m)"
         )
 
-    def _build_sigma_terms():
-        terms = []
-        for ch, _ in charges:
-            if ch.charge_C == 0.0:
-                continue
-            d_i = plane.signed_distance_in_ctx(ch.position_frac)
-            disp = tuple(pi - ri for pi, ri in zip(p_frac, ch.position_frac))
-            r2 = sum(c * c for c in disp)
-            r_d = _frac_to_dec(r2).sqrt()
-            r3_d = r_d * _frac_to_dec(r2)
-            q_d = _frac_to_dec(Fraction(ch.charge_C))
-            terms.append(-(q_d * d_i) / r3_d)
-        return (terms,)
+    n_sq = plane.normal_sq_frac
+    terms: list[tuple[Fraction, Fraction]] = []
+    for ch, _ in charges:
+        if ch.charge_C == 0.0:
+            continue
+        dot_i = plane.signed_dot_frac(ch.position_frac)
+        disp = tuple(pi - ri for pi, ri in zip(p_frac, ch.position_frac))
+        r2 = sum(c * c for c in disp)
+        # -q_i * d_i / r_i^3 = (-q_i * dot_i / r_i^2) / sqrt(n_sq * r_i^2)
+        terms.append((-Fraction(ch.charge_C) * dot_i / r2, n_sq * r2))
 
     try:
-        (sigma_unscaled_f,) = _sum_terms_adaptive(_build_sigma_terms, "sigma_C_per_m2")
+        (sigma_unscaled_f,) = _sum_sqrt_terms_exact((terms,), "sigma_C_per_m2")
         with localcontext() as ctx:
             ctx.prec = 64
             sigma_d = _frac_to_dec(sigma_unscaled_f) / (Decimal(2) * _PI_DEC)
-            n_norm_d = _frac_to_dec(plane.normal_sq_frac).sqrt()
+            n_norm_d = _frac_to_dec(n_sq).sqrt()
             n_unit_d = tuple(_frac_to_dec(c) / n_norm_d for c in plane.normal_frac)
             eps0_d = _frac_to_dec(Fraction(epsilon_0))
             en_d = sigma_d / eps0_d
@@ -366,28 +395,32 @@ def _evaluate_charge_force(
     charges: list[tuple[FreePointCharge, tuple[Fraction, Fraction, Fraction]]],
 ) -> dict:
     p_frac = target.position_frac
-    q_t_frac = Fraction(target.charge_C)
+    q_t = Fraction(target.charge_C)
 
-    def _build_force_terms():
-        q_t_d = _frac_to_dec(q_t_frac)
-        fi_x, fi_y, fi_z = [], [], []
-        ff_x, ff_y, ff_z = [], [], []
+    fi_x: list[tuple[Fraction, Fraction]] = []
+    fi_y: list[tuple[Fraction, Fraction]] = []
+    fi_z: list[tuple[Fraction, Fraction]] = []
+    ff_x: list[tuple[Fraction, Fraction]] = []
+    ff_y: list[tuple[Fraction, Fraction]] = []
+    ff_z: list[tuple[Fraction, Fraction]] = []
+
+    try:
         for ch, img_frac in charges:
-            e_img, _ = _unscaled_point_term_in_ctx(p_frac, img_frac, -ch.charge_C)
-            fi_x.append(q_t_d * e_img[0])
-            fi_y.append(q_t_d * e_img[1])
-            fi_z.append(q_t_d * e_img[2])
+            e_img, _ = _unscaled_point_term_exact(p_frac, img_frac, -ch.charge_C)
+            fi_x.append((q_t * e_img[0][0], e_img[0][1]))
+            fi_y.append((q_t * e_img[1][0], e_img[1][1]))
+            fi_z.append((q_t * e_img[2][0], e_img[2][1]))
         for ch, _ in charges:
             if ch.id == target.id:
                 continue
-            e_other, _ = _unscaled_point_term_in_ctx(p_frac, ch.position_frac, ch.charge_C)
-            ff_x.append(q_t_d * e_other[0])
-            ff_y.append(q_t_d * e_other[1])
-            ff_z.append(q_t_d * e_other[2])
-        return (fi_x, fi_y, fi_z, ff_x, ff_y, ff_z, fi_x + ff_x, fi_y + ff_y, fi_z + ff_z)
-
-    try:
-        sums = _sum_terms_adaptive(_build_force_terms, "charge force")
+            e_other, _ = _unscaled_point_term_exact(p_frac, ch.position_frac, ch.charge_C)
+            ff_x.append((q_t * e_other[0][0], e_other[0][1]))
+            ff_y.append((q_t * e_other[1][0], e_other[1][1]))
+            ff_z.append((q_t * e_other[2][0], e_other[2][1]))
+        sums = _sum_sqrt_terms_exact(
+            (fi_x, fi_y, fi_z, ff_x, ff_y, ff_z, fi_x + ff_x, fi_y + ff_y, fi_z + ff_z),
+            "charge force",
+        )
     except ZeroDivisionError:
         return dict(
             id=ident,
@@ -448,29 +481,25 @@ def _system_interaction_energy(
     charges: list[tuple[FreePointCharge, tuple[Fraction, Fraction, Fraction]]],
 ) -> tuple[float | None, str, str | None]:
     """Exact electrostatic assembly energy U = 1/2 sum_i q_i V_images(r_i) + sum_{i<j} k q_i q_j / r_ij."""
-
-    def _build_energy_terms():
-        terms = []
-        half = Decimal("0.5")
+    terms: list[tuple[Fraction, Fraction]] = []
+    half = Fraction(1, 2)
+    try:
         for i, (ci, _) in enumerate(charges):
             if ci.charge_C == 0.0:
                 continue
-            qi_d = _frac_to_dec(Fraction(ci.charge_C))
+            qi = Fraction(ci.charge_C)
             for cj, img_j in charges:
                 if cj.charge_C == 0.0:
                     continue
-                _, v_img = _unscaled_point_term_in_ctx(ci.position_frac, img_j, -cj.charge_C)
-                terms.append(half * qi_d * v_img)
+                _, (vc, vr2) = _unscaled_point_term_exact(ci.position_frac, img_j, -cj.charge_C)
+                terms.append((half * qi * vc, vr2))
             for j in range(i + 1, len(charges)):
                 cj, _ = charges[j]
                 if cj.charge_C == 0.0:
                     continue
-                _, v_pair = _unscaled_point_term_in_ctx(ci.position_frac, cj.position_frac, cj.charge_C)
-                terms.append(qi_d * v_pair)
-        return (terms,)
-
-    try:
-        (u_unscaled_f,) = _sum_terms_adaptive(_build_energy_terms, "system_interaction_energy_J")
+                _, (vc, vr2) = _unscaled_point_term_exact(ci.position_frac, cj.position_frac, cj.charge_C)
+                terms.append((qi * vc, vr2))
+        (u_unscaled_f,) = _sum_sqrt_terms_exact((terms,), "system_interaction_energy_J")
         with localcontext() as ctx:
             ctx.prec = 64
             k_dec = _coulomb_k_dec()
@@ -527,23 +556,21 @@ def evaluate(raw: bytes) -> dict:
     charges: list[tuple[FreePointCharge, tuple[Fraction, Fraction, Fraction]]] = []
     charges_by_id: dict[str, FreePointCharge] = {}
     total_free_frac = Fraction(0)
-    with localcontext() as ctx:
-        ctx.prec = 64
-        for ident, rec in _records(model, "free_charges"):
-            _keys(rec, ("id", "position_m", "charge_C"), ident)
-            pos = _vec(rec["position_m"], "position_m", BOUND_M)
-            q = _number(rec["charge_C"], "charge_C")
-            ch = FreePointCharge(id=ident, position_m=pos, charge_C=q)
-            s_dec = plane.signed_distance_dec(ch.position_frac)
-            tol = plane.plane_tolerance_dec(ch.position_frac)
-            if s_dec <= tol:
-                raise ValueError(
-                    f"free charge {ident} must lie strictly in the physical vacuum half-space (s > 0)"
-                )
-            img_frac = plane.reflect_frac(ch.position_frac)
-            charges.append((ch, img_frac))
-            charges_by_id[ident] = ch
-            total_free_frac += Fraction(q)
+    for ident, rec in _records(model, "free_charges"):
+        _keys(rec, ("id", "position_m", "charge_C"), ident)
+        pos = _vec(rec["position_m"], "position_m", BOUND_M)
+        q = _number(rec["charge_C"], "charge_C")
+        ch = FreePointCharge(id=ident, position_m=pos, charge_C=q)
+        s_dec = plane.signed_distance_dec(ch.position_frac)
+        tol = plane.plane_tolerance_dec(ch.position_frac)
+        if s_dec <= tol:
+            raise ValueError(
+                f"free charge {ident} must lie strictly in the physical vacuum half-space (s > 0)"
+            )
+        img_frac = plane.reflect_frac(ch.position_frac)
+        charges.append((ch, img_frac))
+        charges_by_id[ident] = ch
+        total_free_frac += Fraction(q)
 
     probe_requests = []
     for ident, rec in _optional_records(model, "probes"):
