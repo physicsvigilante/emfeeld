@@ -6,9 +6,9 @@ circulates counterclockwise when viewed from the tip of +normal, producing
 magnetic dipole moment m = I * pi * R^2 * n_hat).
 
 Uses adaptive-precision Decimal Arithmetic-Geometric Mean (AGM) evaluation of
-complete elliptic integrals K(m) and E(m) (64 -> 128 -> 256 digits) with exact
-on-axis (rho = 0) and cancellation-free near-axis (rho/Q <= 1e-20) branches,
-never truncating far-field higher-order multipoles.
+complete elliptic integrals K(m) and E(m) (64 -> 128 -> 256 -> 512 digits) for
+all off-axis points (rho > 0) and the exact rotational-symmetry formula on-axis
+(rho = 0), with no near-axis or far-field series truncation.
 """
 from __future__ import annotations
 
@@ -28,13 +28,16 @@ _PI_DEC = Decimal(
     "9550582231725359408128481117450284102701938521105559644622948954"
     "9303819644288109756659334461284756482337867831652712019091456485"
     "6692346034861045432664821339360726024914127372458700660631558817"
+    "4881520920962829254091715364367892590360011330530548820466521384"
+    "1469519415116094330572703657595919530921861173819326117931051185"
+    "4807446237996274956735188575272489122793818301194912983367336244"
+    "0656643086021394946395224737190702179860943702770539217176293176"
 )
 _TINY = float(np.finfo(float).tiny)
 _SUBNORMAL_TOL_DEC = Decimal(8) * Decimal.from_float(math.ulp(1.0))
 _RES_DEC = Decimal(64) * Decimal.from_float(math.ulp(1.0))
 _BOUND_M = 1e5
-_NEAR_AXIS_RATIO = Decimal("1e-20")
-_ADAPTIVE_PRECS = (64, 128, 256)
+_ADAPTIVE_PRECS = (64, 128, 256, 512)
 _GUARD_DIGITS = 20
 
 
@@ -147,7 +150,7 @@ class CircularCurrentLoop:
                 sum((abs(_frac_to_dec(rk)) / rho_d) * uc for rk, uc in zip(rho_vec, ulp_coords))
                 + Decimal.from_float(math.ulp(self.radius_m))
             )
-        local_ulp = (abs(dr_d) / wire_dist) * drho_ulp + (abs(z_d) / wire_dist) * dz_ulp
+        local_ulp = drho_ulp + dz_ulp
         tol = Decimal(64) * local_ulp
         if wire_dist <= tol:
             raise WireAxisError("magnetic field undefined on or numerically unresolved near circular loop filament")
@@ -180,28 +183,14 @@ class CircularCurrentLoop:
             q_sq = sum_ra * sum_ra + z_d * z_d
             q_d = q_sq.sqrt()
 
-            if rho_sq == 0 or rho_d <= _NEAR_AXIS_RATIO * q_d:
-                # Exact on-axis (rho == 0) or near-axis (rho/Q <= 1e-20, relative error < 1e-40).
+            if rho_sq == 0:
+                # Exact on-axis formula by rotational symmetry (B_rho == 0 identically).
                 r2_axis = a_d * a_d + z_d * z_d
                 r_axis = r2_axis.sqrt()
                 bz_d = (mu0_d * curr_d * a_d * a_d) / (Decimal(2) * r2_axis * r_axis)
-                if rho_sq == 0 or dot_dn == 0:
-                    return tuple(bz_d * nu for nu in n_unit), True
-                brho_d = (
-                    Decimal(3) * mu0_d * curr_d * a_d * a_d * z_d * rho_d
-                ) / (Decimal(4) * r2_axis * r2_axis * r_axis)
-                rho_unit = tuple(_frac_to_dec(x) / rho_d for x in rho_vec)
-                b_vec = tuple(bz_d * nu + brho_d * ru for nu, ru in zip(n_unit, rho_unit))
-                scale = Decimal(10) ** (prec - _GUARD_DIGITS)
-                for idx in range(3):
-                    t1 = abs(bz_d * n_unit[idx])
-                    t2 = abs(brho_d * rho_unit[idx])
-                    mag = t1 + t2
-                    if mag > 0 and (b_vec[idx] == 0 or abs(b_vec[idx]) * scale < mag):
-                        return b_vec, False
-                return b_vec, True
+                return tuple(bz_d * nu for nu in n_unit), True
 
-            # Exact general off-axis Biot-Savart via Decimal AGM (no dipole truncation).
+            # Exact general off-axis Biot-Savart via adaptive Decimal AGM (no truncation).
             m_d = (Decimal(4) * a_d * rho_d) / q_sq
             one_minus_m_d = alpha_sq / q_sq
             k_val, e_val = _agm_ke(m_d, one_minus_m_d, prec)
@@ -215,6 +204,7 @@ class CircularCurrentLoop:
             if bz_mag > 0 and (bz_br == 0 or abs(bz_br) * scale < bz_mag):
                 return (Decimal(0), Decimal(0), Decimal(0)), False
             bz_d = pref * bz_br
+            bz_eff_mag = abs(pref) * bz_mag
 
             if dot_dn == 0:
                 return tuple(bz_d * nu for nu in n_unit), True
@@ -225,14 +215,15 @@ class CircularCurrentLoop:
             br_mag = abs(br_t1) + abs(br_t2)
             if br_mag > 0 and (br_br == 0 or abs(br_br) * scale < br_mag):
                 return (Decimal(0), Decimal(0), Decimal(0)), False
-            brho_d = pref * (z_d / rho_d) * br_br
+            br_scale = pref * (z_d / rho_d)
+            brho_d = br_scale * br_br
+            brho_eff_mag = abs(br_scale) * br_mag
 
             rho_unit = tuple(_frac_to_dec(x) / rho_d for x in rho_vec)
             b_vec = tuple(bz_d * nu + brho_d * ru for nu, ru in zip(n_unit, rho_unit))
             for idx in range(3):
-                t1 = abs(bz_d * n_unit[idx])
-                t2 = abs(brho_d * rho_unit[idx])
-                mag = t1 + t2
+                # Propagate full uncancelled elliptic-bracket magnitudes into Cartesian sum.
+                mag = bz_eff_mag * abs(n_unit[idx]) + brho_eff_mag * abs(rho_unit[idx])
                 if mag > 0 and (b_vec[idx] == 0 or abs(b_vec[idx]) * scale < mag):
                     return b_vec, False
             return b_vec, True

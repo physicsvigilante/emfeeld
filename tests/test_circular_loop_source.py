@@ -362,6 +362,28 @@ def test_resolved_filament_gap_translation_invariance():
     with pytest.raises(WireAxisError):
         l_x.field_at((90001.0 + 2.0 * math.ulp(90001.0), 0.0, 0.0))
 
+    # Round 2 P2 #2: On-radius unresolved axial gap (z=1e-16 < ulp(1.0)) must fail closed
+    # consistently at both r == R and nextafter(R, +inf).
+    with pytest.raises(WireAxisError):
+        l0.field_at((1.0, 0.0, 1e-16))
+    with pytest.raises(WireAxisError):
+        l0.field_at((math.nextafter(1.0, math.inf), 0.0, 1e-16))
+
+
+def test_rotated_near_axis_cancellation_sign_and_value():
+    # Round 2 P2 #1: Rotated near-axis cancellation (rho/Q ~ 2.4e-21) where leading O(1) and O(rho)
+    # Cartesian z-terms cancel; full adaptive AGM preserves the true positive sign and value.
+    s = 2.0**-70
+    loop = CircularCurrentLoop(
+        center_m=(0.0, 0.0, 0.0),
+        normal=(1.0, 0.0, -3.0 * s),
+        radius_m=1.0,
+        current_A=1.0,
+    )
+    b = loop.field_at((1.0, 0.0, s))
+    assert b[2] > 0.0
+    assert math.isclose(b[2], 8.10003761667705e-70, rel_tol=1e-9)
+
 
 def test_tilted_loop_analytic_bounds_enclosure():
     # P2 #3: Tilted loop center=(0,0,0), normal=(2,1,1), R=1 has exact y/z extents +/-sqrt(5/6).

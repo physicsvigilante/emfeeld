@@ -24,8 +24,8 @@ Adds `circular_current_loop` as a composable static vacuum magnetic source in `m
 
 - **Exact off-axis Biot–Savart**: in loop-centered cylindrical coordinates $(\rho, z)$ with $Q^2 = (R + \rho)^2 + z^2$, $\alpha^2 = (R - \rho)^2 + z^2$, and $m = 4 R \rho / Q^2$,
   $$B_z = \frac{\mu_0 I}{2\pi Q}\left[K(m) + \frac{R^2 - \rho^2 - z^2}{\alpha^2} E(m)\right], \qquad B_\rho = \frac{\mu_0 I z}{2\pi \rho Q}\left[-K(m) + \frac{R^2 + \rho^2 + z^2}{\alpha^2} E(m)\right],$$
-  evaluated via adaptive-precision Decimal Arithmetic-Geometric Mean (AGM, `64 -> 128 -> 256` digits) without far-field dipole truncation, plus exact on-axis ($\rho = 0$) and cancellation-free near-axis ($\rho / Q \le 10^{-20}$) branches. Severely cancelled multi-loop totals in `magnetic-field` are refined in high-precision Decimal (`128 -> 256` digits) or fail closed with `numerical_error`.
-- **Filament singularity**: probes or trajectories on or numerically unresolved near the circular filament (checked against the coordinate-wise first-order propagated float64 ULP bound on radial and axial separation) report `domain_error` (`WireAxisError`), never a softened value.
+  evaluated via adaptive-precision Decimal Arithmetic-Geometric Mean (AGM, `64 -> 128 -> 256 -> 512` digits) for all off-axis points ($\rho > 0$) and the exact rotational-symmetry formula on-axis ($\rho = 0$), with no near-axis or far-field series truncation. Severely cancelled multi-loop totals in `magnetic-field` are refined in high-precision Decimal (`128 -> 256` digits) or fail closed with `numerical_error`.
+- **Filament singularity**: probes or trajectories on or numerically unresolved near the circular filament (checked against the 2D sum of coordinate-wise propagated float64 ULP bounds on radial and axial separation) report `domain_error` (`WireAxisError`), never a softened value.
 - **Boundaries**: ideal infinitely thin steady DC filament in vacuum; no finite wire thickness, self-inductance, backreaction, or radiation.
 
 ## Example
