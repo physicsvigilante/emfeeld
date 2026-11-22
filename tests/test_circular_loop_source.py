@@ -375,6 +375,36 @@ def test_far_field_higher_order_dipole_null_and_two_loop_cancellation():
     assert rep_zero_wire["status"] == "ok"
     assert rep_zero_wire["probes"][0]["total_B_T"] == [0.0, 0.0, 0.0]
 
+    # Round 4 P2 #1: Two opposite float_max uniform fields + an inert loop must not overflow fsum.
+    import sys
+    m = sys.float_info.max
+    rep_max = evaluate_magnetic(json.dumps({
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {"id": "u_plus", "type": "uniform_magnetic_field", "B_T": [m, 0.0, 0.0]},
+            {"id": "u_minus", "type": "uniform_magnetic_field", "B_T": [-m, 0.0, 0.0]},
+            {"id": "inactive", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1.0, "current_A": 0.0},
+        ],
+        "probes": [{"id": "origin", "position_m": [0.0, 0.0, 0.0]}],
+    }).encode("utf-8"))
+    assert rep_max["status"] == "ok"
+    assert rep_max["probes"][0]["total_B_T"] == [0.0, 0.0, 0.0]
+
+    # Round 4 P2 #2: Two coaxial loops offset by 1e-265 m must NOT falsely report exact zero;
+    # 512-digit refinement resolves the true nonzero total B_z ~ -3.33216220317882e-252 T.
+    rep_tiny_shift = evaluate_magnetic(json.dumps({
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {"id": "a", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1e-8, "current_A": 10000.0},
+            {"id": "b", "type": "circular_current_loop", "center_m": [0, 0, 1e-265], "normal": [0, 0, 1], "radius_m": 1e-8, "current_A": -10000.0},
+        ],
+        "probes": [{"id": "p", "position_m": [0.0, 0.0, 1e-8]}],
+    }).encode("utf-8"))
+    assert rep_tiny_shift["status"] == "ok"
+    assert math.isclose(rep_tiny_shift["probes"][0]["total_B_T"][2], -3.33216220317882e-252, rel_tol=1e-13)
+
 
 def test_resolved_filament_gap_translation_invariance():
     # P2 #2: Translating both loop and probe by (0, 100000, 0) preserves the resolved x-gap (5e-10 m).
