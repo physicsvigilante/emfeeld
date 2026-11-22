@@ -201,3 +201,40 @@ def test_capabilities_lists_finite_straight_wire_segment():
     caps = get_capabilities()
     assert "finite_straight_wire_segment" in caps["static_magnetic_field"]["sources"]
     assert "finite_straight_wire_segment" in caps["lorentz_motion"]["magnetic_sources"]
+
+
+def test_presentation_bounds_frame_distant_finite_segment_with_stationary_particle():
+    """Regression for PR #77 P2: finite wire segment endpoints are included in 3D scene bounds."""
+    model = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {
+                "id": "far_seg",
+                "type": "finite_straight_wire_segment",
+                "start_m": [50.0, 0.0, 0.0],
+                "end_m": [50.0, 1.0, 0.0],
+                "current_A": 5.0,
+            }
+        ],
+        "electric_sources": [],
+        "particles": [
+            {
+                "id": "still",
+                "mass_kg": 1.0,
+                "charge_C": 0.0,
+                "position_m": [0.0, 0.0, 0.0],
+                "velocity_m_s": [0.0, 0.0, 0.0],
+            }
+        ],
+        "time": {"duration_s": 1.0, "samples": 2},
+    }
+    rep = evaluate_lorentz(json.dumps(model).encode())
+    pres = prepare_from_report(rep, source_model=model)
+    xmin, xmax, ymin, ymax, zmin, zmax = pres.bounds_m
+    assert xmin < 0.0 and xmax > 50.0
+    assert ymin < 0.0 and ymax > 1.0
+    assert zmin < 0.0 and zmax > 0.0
+    # Marker stays visibly scaled to the framed scene span (~2.2% of span)
+    span = max(xmax - xmin, ymax - ymin, zmax - zmin)
+    assert pres.trajectories[0].marker_radius_m == pytest.approx(0.022 * span, rel=1e-12)

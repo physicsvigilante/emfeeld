@@ -164,7 +164,13 @@ def render_lorentz_pyvista(
             end = np.asarray(src.end_m, dtype=float)
             axis = np.asarray(src.direction, dtype=float)
             seg_len = float(np.linalg.norm(end - start))
-            plot.add_mesh(pv.Line(start, end), line_width=4, color="#d95f02", show_scalar_bar=False)
+            plot.add_mesh(
+                pv.Line(start, end),
+                line_width=4,
+                color="#d95f02",
+                show_scalar_bar=False,
+                name=f"lorentz_segment_{src.id}",
+            )
             if src.signed_strength and seg_len > 0:
                 sign = 1.0 if src.signed_strength > 0 else -1.0
                 mid = 0.5 * (start + end)
