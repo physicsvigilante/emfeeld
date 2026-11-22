@@ -146,14 +146,24 @@ class ConductingSphere:
     def surface_membership_tolerance_dec(self, point_frac: tuple[Fraction, Fraction, Fraction]) -> Decimal:
         """Stricter affirmative r = R membership tolerance for dedicated surface_probes.
 
-        Bounded by both global coordinate roundoff and a small fraction of radius_m so
-        translated small spheres cannot certify physically interior/exterior points as on r = R.
+        Uses coordinate-wise first-order float64 roundoff along the radial direction
+        rather than the isotropic global-norm exclusion bound, capped at 1e-9 * radius_m.
         """
-        excl_tol = self.surface_tolerance_dec(point_frac)
+        disp = self.offset_frac(point_frac)
+        _, r_dec = self.radial_distance_dec(point_frac)
+        if r_dec == 0:
+            return Decimal(0)
         with localcontext() as ctx:
             ctx.prec = 64
+            radial_ulp = Decimal(0)
+            for dk, pk, ck in zip(disp, point_frac, self.center_m):
+                if dk == 0:
+                    continue
+                ulp_sum = Decimal.from_float(math.ulp(float(pk))) + Decimal.from_float(math.ulp(ck))
+                radial_ulp += (abs(_frac_to_dec(dk)) / r_dec) * ulp_sum
+            local_tol = Decimal(16) * (radial_ulp + Decimal.from_float(math.ulp(self.radius_m)))
             rel_cap = _SURFACE_MEMBERSHIP_REL_TOL * Decimal.from_float(self.radius_m)
-        return min(excl_tol, rel_cap)
+        return min(local_tol, rel_cap)
 
     def kelvin_image_position_frac(
         self,
@@ -384,6 +394,10 @@ def _evaluate_surface_probe(
                 rho_d = _frac_to_dec(rho2).sqrt()
             if rho_d <= tol:
                 raise ZeroDivisionError("surface_probe_unresolved_near_free_charge")
+            with localcontext() as ctx:
+                ctx.prec = 64
+                if abs(s_dec) > _SURFACE_MEMBERSHIP_REL_TOL * rho_d:
+                    raise ValueError("surface_probe radial offset unresolved relative to nearby free charge")
             q_f = Fraction(entry.charge.charge_C)
             # -q_i (d_i^2 - R^2) / (R rho^3) = (-q_i (d_i^2 - R^2) / (R rho^2)) / sqrt(rho^2)
             terms.append((-q_f * (entry.d_sq - r2_frac) / (r_frac * rho2), rho2))

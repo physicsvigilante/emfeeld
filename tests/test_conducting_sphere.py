@@ -540,6 +540,41 @@ def test_shifted_microsphere_surface_probe_membership_guard():
     assert math.isclose(mod_rep["surface_probes"][0]["sigma_C_per_m2"], sig_mod, rel_tol=1e-13)
 
 
+def test_shifted_near_charge_surface_probe_witness():
+    # Shifted sphere (center [0, 100000, 0], R=1) with a very close charge 4e-9 m outside:
+    # 1. Off-surface point [1.0000000009, 100000, 0] is ~4e6 local ULPs off r=R -> refused.
+    base = {
+        "model_version": 1,
+        "kind": "conducting_sphere",
+        "sphere": {"center_m": [0.0, 100000.0, 0.0], "radius_m": 1.0, "boundary": "grounded"},
+        "free_charges": [{"id": "q", "position_m": [1.000000004, 100000.0, 0.0], "charge_C": 1e-18}],
+    }
+    with pytest.raises(ValueError, match="does not lie on the conducting sphere"):
+        _eval(dict(base, surface_probes=[{"id": "off", "position_m": [1.0000000009, 100000.0, 0.0]}]))
+
+    # 2. Exact true-surface pole [1.0, 100000.0, 0.0] succeeds with the exact boundary density.
+    ok_rep = _eval(dict(base, surface_probes=[{"id": "pole", "position_m": [1.0, 100000.0, 0.0]}]))
+    assert ok_rep["status"] == "ok"
+    d = 1.000000004
+    sig_exp = -1e-18 * (d + 1.0) / (4.0 * math.pi * (d - 1.0) ** 2)
+    assert math.isclose(ok_rep["surface_probes"][0]["sigma_C_per_m2"], sig_exp, rel_tol=1e-14)
+
+    # 3. Even when a radial offset is within local coordinate ULP (e.g. shifted along +x),
+    #    if |r - R| is not negligible compared to a nearby free charge distance, fail closed.
+    x_off = 90001.0 + 4.0 * math.ulp(90001.0)
+    rot_rep = _eval({
+        "model_version": 1,
+        "kind": "conducting_sphere",
+        "sphere": {"center_m": [90000.0, 0.0, 0.0], "radius_m": 1.0, "boundary": "grounded"},
+        "free_charges": [{"id": "q", "position_m": [90001.000000004, 0.0, 0.0], "charge_C": 1e-18}],
+        "surface_probes": [{"id": "near_off", "position_m": [x_off, 0.0, 0.0]}],
+    })
+    assert rot_rep["status"] == "failed"
+    assert rot_rep["surface_probes"][0]["status"] == "numerical_error"
+    assert rot_rep["surface_probes"][0]["sigma_C_per_m2"] is None
+    assert rot_rep["surface_probes"][0]["E_vacuum_side_N_C"] is None
+
+
 def test_example_cli_capabilities_and_fresh_output(tmp_path: Path):
     caps = get_capabilities()
     assert "conducting_sphere" in caps["commands"]
