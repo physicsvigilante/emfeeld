@@ -526,11 +526,19 @@ def inspect_run(output, *, expected_reference=None):
                     times = tr.get('time_s')
                     pos = tr.get('position_m')
                     vel = tr.get('velocity_m_s')
-                    if (not isinstance(times, list) or len(times) != packet['time']['samples']
+                    kin = tr.get('kinetic_J')
+                    pot = tr.get('potential_J')
+                    expected_times = np.linspace(0.0, float(packet['time']['duration_s']), int(packet['time']['samples']))
+                    if (not isinstance(times, list) or len(times) != len(expected_times)
+                            or any(type(t) not in (int, float) for t in times)
                             or times[0] != 0.0
-                            or not math.isclose(float(times[-1]), float(packet['time']['duration_s']), rel_tol=0.0, abs_tol=1e-12)
-                            or not isinstance(pos, list) or pos[0] != [float(x) for x in part['position_m']]
-                            or not isinstance(vel, list) or vel[0] != [float(x) for x in part['velocity_m_s']]):
+                            or not np.allclose(np.asarray(times, dtype=float), expected_times, rtol=0.0, atol=1e-12)
+                            or not isinstance(pos, list) or len(pos) != len(expected_times)
+                            or pos[0] != [float(x) for x in part['position_m']]
+                            or not isinstance(vel, list) or len(vel) != len(expected_times)
+                            or vel[0] != [float(x) for x in part['velocity_m_s']]
+                            or not isinstance(kin, list) or len(kin) != len(expected_times)
+                            or not isinstance(pot, list) or len(pot) != len(expected_times)):
                         raise RevisionError('wrong_revision', 'native lorentz time grid or initial state disagrees with generated packet')
             recorded_obs = decode((output/'native/observations.json').read_bytes())
             expected_obs = {'input_sha256': report['input_sha256'], 'results': _extract_lorentz_observations(report, inv)}
@@ -556,14 +564,15 @@ def inspect_run(output, *, expected_reference=None):
         if report['input'] != packet:
             raise RevisionError('wrong_revision', 'native results belong to another generated packet')
         kind = packet['scene']['kind']
-        if 'kind' in report and report['kind'] != kind:
+        if report.get('kind') != kind:
             raise RevisionError('wrong_revision', 'native result kind disagrees with generated packet')
         results = report.get('results')
         expected_obs = packet['observations']
         if not isinstance(results, list) or len(results) != len(expected_obs):
             raise RevisionError('wrong_revision', 'native result count disagrees with generated packet')
         for req, row in zip(expected_obs, results):
-            if not isinstance(row, dict) or row.get('id') != req['id'] or row.get('type') != req['type']:
+            if (not isinstance(row, dict) or row.get('id') != req['id']
+                    or row.get('type') != req['type'] or row.get('kind') != kind):
                 raise RevisionError('wrong_revision', 'native result identity or type disagrees with generated packet')
             if 'position_m' in req and row.get('position_m') != req['position_m']:
                 raise RevisionError('wrong_revision', 'field result location disagrees with generated packet')
@@ -583,10 +592,32 @@ def inspect_run(output, *, expected_reference=None):
                 if row.get('particle_index') != req['particle_index']:
                     raise RevisionError('wrong_revision', 'native trajectory_event particle_index disagrees with generated packet')
             expected_unit = _expected_observation_unit(kind, req)
-            if expected_unit is not None and 'unit' in row and row['unit'] != expected_unit:
-                raise RevisionError('wrong_revision', 'native result unit disagrees with generated packet')
-        if summary.get('request_statuses') != {r['id']: r['status'] for r in results}:
-            raise RevisionError('wrong_revision', 'summary request_statuses disagree with native results')
+            if expected_unit is not None:
+                if row.get('status') == 'ok' and row.get('unit') != expected_unit:
+                    raise RevisionError('wrong_revision', 'native result unit disagrees with generated packet')
+                if 'unit' in row and row['unit'] != expected_unit:
+                    raise RevisionError('wrong_revision', 'native result unit disagrees with generated packet')
+        expected_statuses = {r['id']: r['status'] for r in results}
+        expected_unfulfilled = {
+            r['id']: r['status'] if r['status'] != 'ok' else 'reference_mismatch'
+            for r in results
+            if r['status'] != 'ok' or (isinstance(r.get('check'), dict) and r['check'].get('passed') is False)
+        }
+        if analysis['mode'] == 'trajectory' or not packet['scene']['particles']:
+            checks_rec = decode((output/'native/checks.json').read_bytes())
+            expected_num_ok = all(bool(c.get('passed')) for c in checks_rec.get('trajectory_checks', []))
+            expected_render_ready = bool(checks_rec.get('render_ready'))
+        else:
+            expected_num_ok = True
+            expected_render_ready = False
+        expected_complete = (not expected_unfulfilled) and expected_num_ok
+        if (summary.get('request_statuses') != expected_statuses
+                or summary.get('unfulfilled_requests') != expected_unfulfilled
+                or summary.get('numerical_checks_passed') != expected_num_ok
+                or summary.get('render_ready') != expected_render_ready
+                or summary.get('execution_complete') != expected_complete
+                or summary.get('status') != ('complete' if expected_complete else 'partial')):
+            raise RevisionError('wrong_revision', 'summary acceptance flags disagree with native results')
     return run, revision, summary, report
 
 

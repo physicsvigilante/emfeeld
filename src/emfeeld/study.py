@@ -260,7 +260,8 @@ def _comparisons(a, b, *, observation_ids=None, baseline_missing_status='not_ava
             'comparison': 'not_available',
         }
         if x is not None and y is not None and x['status'] == y['status'] == 'ok':
-            if 'value' in x and 'value' in y and x.get('unit') == y.get('unit'):
+            if ('value' in x and 'value' in y
+                    and isinstance(x.get('unit'), str) and x.get('unit') == y.get('unit')):
                 left, right = np.asarray(x['value'], dtype=float), np.asarray(y['value'], dtype=float)
                 if left.shape == right.shape:
                     if x.get('time_s') != y.get('time_s'):

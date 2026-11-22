@@ -233,6 +233,19 @@ def _captured_path(root: Path, value: str) -> Path:
     return path
 
 
+def _exact_json_equal(actual, expected) -> bool:
+    """Recursive JSON equality that never equates Python bool with int/float 0 or 1."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        return actual == expected
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(_exact_json_equal(a, b) for a, b in zip(actual, expected))
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return set(actual) == set(expected) and all(_exact_json_equal(actual[k], expected[k]) for k in actual)
+    return type(actual) is type(expected) and actual == expected
+
+
 def inspect_sweep(output):
     """Verify the captured sweep, member summaries, and comparisons without executing physics."""
     output = Path(output)
@@ -243,7 +256,7 @@ def inspect_sweep(output):
     raw = (output/'inputs/sweep.json').read_bytes()
     spec = decode(raw)
     for key in ('id', 'parent', 'target_id', 'property', 'expected_value'):
-        if spec.get(key) != report.get(key):
+        if not _exact_json_equal(spec.get(key), report.get(key)):
             raise RevisionError('sweep_integrity', f'sweep summary {key} disagrees with captured sweep input')
     inv = decode((output/'inputs/investigation.json').read_bytes())
     requested_ids = [obs['id'] for obs in inv['observations']]
@@ -259,7 +272,8 @@ def inspect_sweep(output):
     admitted = ('variant_minus_baseline', 'separate_event_states_not_equal_times')
     for i, (expected_value, member) in enumerate(zip(spec['values'], members), start=1):
         ident = _member_id(spec['id'], i)
-        if (member.get('index') != i or member.get('value') != expected_value
+        if (type(member.get('index')) is not int or member.get('index') != i
+                or not _exact_json_equal(member.get('value'), expected_value)
                 or member.get('revision_id') != ident):
             raise RevisionError('sweep_integrity', f'member {i} identity or value disagrees with sweep spec')
         if not base_summary['execution_complete']:
@@ -281,7 +295,7 @@ def inspect_sweep(output):
         }
         decision = decode((member_dir / 'decision.json').read_bytes())
         if (member.get('proposal_sha256') != proposal_digest
-                or proposal != expected_proposal
+                or not _exact_json_equal(proposal, expected_proposal)
                 or decision.get('proposal_sha256') != proposal_digest
                 or decision.get('proposal_id') != ident
                 or member.get('decision') != decision.get('status')
@@ -303,7 +317,7 @@ def inspect_sweep(output):
                 raise RevisionError('sweep_integrity', f'complete member {i} is missing comparison_path')
             saved_cmp = decode(_captured_path(output, member['comparison_path']).read_bytes())
             expected_cmp = model_runs.compare_runs(output/'baseline', child_dir)
-            if saved_cmp != expected_cmp:
+            if not _exact_json_equal(saved_cmp, expected_cmp):
                 raise RevisionError('sweep_integrity', f'member {i} saved comparison disagrees with inspected runs')
             measurements = expected_cmp['measurements']
             expected_status = (

@@ -13,7 +13,7 @@ from scipy.constants import epsilon_0, G
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _strict_io import protect_report_output, read_strict_json, validate_scene_numbers, write_report_json
+from _strict_io import protect_report_output, read_strict_json, validate_packet_and_result_numbers, write_report_json
 
 
 def field_potential(scene, point):
@@ -69,9 +69,7 @@ def check(output):
         for run in record['runs']:
             path=output/run['path'];packet=read_strict_json(path/'native/packet.json')
             native=read_strict_json(path/'native/result.json');scene=packet['scene']
-            if native.get('input')!=packet:
-                raise AssertionError(f'native report input disagrees with retained packet: {path}')
-            validate_scene_numbers(scene)
+            validate_packet_and_result_numbers(packet, native)
             measured={r['id']:r for r in native['results']}
             nstatic=0
             for request in packet['observations']:

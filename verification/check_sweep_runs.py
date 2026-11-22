@@ -14,7 +14,7 @@ from scipy.constants import G, epsilon_0
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _strict_io import protect_report_output, read_strict_json, validate_scene_numbers, write_report_json
+from _strict_io import protect_report_output, read_strict_json, validate_packet_and_result_numbers, write_report_json
 
 K = 1.0 / (4.0 * np.pi * epsilon_0)
 
@@ -96,10 +96,8 @@ def verify(directory,case):
     checks=[]; dynamic=case in ('E1','G1')
     for member, (location,report) in enumerate(zip(locations,reports)):
         packet=read_strict_json(location/'native/packet.json')
-        if report.get('input')!=packet:
-            raise AssertionError(f'native report input disagrees with retained packet: {location}')
+        validate_packet_and_result_numbers(packet, report)
         scene=report['input']['scene']
-        validate_scene_numbers(scene)
         assert scene['kind']==('gravity' if case=='G1' else 'electric')
         for observation in report['results']:
             if observation['type'] not in ('field','potential'): continue

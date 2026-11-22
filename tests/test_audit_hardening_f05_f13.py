@@ -551,3 +551,129 @@ def test_r2_p2_4_check_sweep_runs_rejects_boolean_coordinate_in_scene(tmp_path):
     spec_mod.loader.exec_module(checker)
     with pytest.raises(ValueError, match="finite non-boolean JSON number"):
         checker.verify(sweep_dir, "T1")
+
+
+def test_r3_p2_1_electric_partial_relabelled_complete_rejected(tmp_path):
+    scene = {
+        "schema_version": 1,
+        "title": "Point singularity",
+        "kind": "electric",
+        "sources": [{"type": "point", "charge_C": 1e-9, "center_m": [0.0, 0.0, 0.0]}],
+        "particles": [],
+        "bounds_m": [-2, 2, -2, 2, -2, 2],
+    }
+    store, ref = _import_model(tmp_path, scene, ["q0"], [])
+    obs = [{"id": "probe", "type": "field", "position_m": [0.0, 0.0, 0.0]}]
+    summary, run_dir = _run(tmp_path, store, ref, obs, STATIC, "partial-elec")
+    assert summary["status"] == "partial" and summary["request_statuses"] == {"probe": "domain_error"}
+    forged = dict(summary)
+    forged.update(status="complete", execution_complete=True, render_ready=True)
+    (run_dir / "summary.json").write_bytes(encode(forged))
+    (run_dir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_dir)}))
+    with pytest.raises(RevisionError, match="summary acceptance flags disagree"):
+        model_runs.inspect_run(run_dir)
+
+
+def test_r3_p2_2_lorentz_interior_timestamp_mutation_rejected(tmp_path):
+    store, ref = _import_model(tmp_path, _lorentz_doc(b_vec=(0.0, 0.0, 1.0)), ["b"], ["p"])
+    ana = {
+        "analysis_version": 1,
+        "id": "grid",
+        "mode": "trajectory",
+        "duration_s": 1.0,
+        "samples": 11,
+        "checks": {"position_atol_m": 1e-9, "velocity_atol_m_s": 1e-9, "rtol": 1e-10, "max_normalized_energy_drift": 1e-8},
+    }
+    obs = [{"id": "end", "type": "trajectory_sample", "particle_id": "p", "quantity": "position", "sample_index": 10}]
+    _, run_dir = _run(tmp_path, store, ref, obs, ana, "lor-grid")
+    res_p = run_dir / "native/result.json"
+    mut = decode(res_p.read_bytes())
+    mut["trajectories"][0]["time_s"][5] = 0.55
+    res_p.write_bytes(encode(mut))
+    (run_dir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_dir)}))
+    with pytest.raises(RevisionError, match="time grid or initial state disagrees"):
+        model_runs.inspect_run(run_dir)
+
+
+def test_r3_p2_3_check_sweep_runs_rejects_boolean_observation_coord_and_result_value(tmp_path):
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_sweeps import go, setup_case
+
+    spec_mod = importlib.util.spec_from_file_location("check_sweep_runs_r3", ROOT / "verification/check_sweep_runs.py")
+    checker = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(checker)
+
+    # Case 1: Boolean in observation position_m (packet + echoed result + result row).
+    d1 = tmp_path / "obs-bool"
+    d1.mkdir()
+    store1, _, spec1 = setup_case(d1)
+    go(d1, store1, spec1)
+    sw1 = d1 / "sweep-output"
+    for rel in ("baseline/native/packet.json", "baseline/native/result.json"):
+        p = sw1 / rel
+        data = decode(p.read_bytes())
+        obs_list = data["observations"] if "observations" in data else data["input"]["observations"]
+        obs_list[0]["position_m"][1] = False
+        if "results" in data:
+            data["results"][0]["position_m"][1] = False
+        p.write_bytes(encode(data))
+    with pytest.raises(ValueError, match="finite non-boolean JSON number"):
+        checker.verify(sw1, "T1")
+
+    # Case 2: Boolean in result value.
+    d2 = tmp_path / "val-bool"
+    d2.mkdir()
+    store2, _, spec2 = setup_case(d2)
+    go(d2, store2, spec2)
+    sw2 = d2 / "sweep-output"
+    rp = sw2 / "baseline/native/result.json"
+    rdata = decode(rp.read_bytes())
+    rdata["results"][0]["value"][1] = False
+    rp.write_bytes(encode(rdata))
+    with pytest.raises(ValueError, match="finite non-boolean JSON number"):
+        checker.verify(sw2, "T1")
+
+
+def test_r3_p2_4_missing_required_unit_rejected_and_comparisons_fail_closed(tmp_path):
+    from emfeeld import study
+
+    scene = {
+        "schema_version": 1,
+        "title": "Missing unit",
+        "kind": "electric",
+        "sources": [{"type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]}],
+        "particles": [],
+        "bounds_m": [-2, 2, -2, 2, -2, 2],
+    }
+    store, ref = _import_model(tmp_path, scene, ["e0"], [])
+    obs = [{"id": "E", "type": "field", "position_m": [0.0, 0.0, 0.0]}]
+    _, run_dir = _run(tmp_path, store, ref, obs, STATIC, "no-unit")
+    res_p = run_dir / "native/result.json"
+    mut = decode(res_p.read_bytes())
+    del mut["results"][0]["unit"]
+    res_p.write_bytes(encode(mut))
+    (run_dir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_dir)}))
+    with pytest.raises(RevisionError, match="unit disagrees"):
+        model_runs.inspect_run(run_dir)
+
+    # study._comparisons also fails closed if unitless rows ever reach it directly.
+    malformed = {"results": [{"id": "E", "status": "ok", "value": [1.0, 0.0, 0.0]}]}
+    rows = study._comparisons(malformed, malformed)
+    assert rows[0]["comparison"] == "not_available"
+
+
+def test_r3_p2_5_sweep_boolean_zero_member_value_rejected(tmp_path):
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_sweeps import go, setup_case
+
+    store, _, spec = setup_case(tmp_path)
+    spec["values"] = [0.0]
+    go(tmp_path, store, spec)
+    sweep_dir = tmp_path / "sweep-output"
+    summary_p = sweep_dir / "summary.json"
+    summary = decode(summary_p.read_bytes())
+    summary["members"][0]["value"] = False
+    summary_p.write_bytes(encode(summary))
+    (sweep_dir / "integrity.json").write_bytes(encode({"files": sweeps._inventory(sweep_dir)}))
+    with pytest.raises(RevisionError, match="identity or value disagrees"):
+        sweeps.inspect_sweep(sweep_dir)

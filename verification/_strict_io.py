@@ -115,6 +115,51 @@ def validate_scene_numbers(scene: Any) -> None:
         _check_finite_vector(scene["bounds_m"], "scene.bounds_m", 6)
 
 
+_NUMERIC_OBS_FIELDS = (
+    "position_m", "from_m", "to_m", "test_charge_C", "test_mass_kg",
+    "sample_index", "time_s", "max_time_error_s", "max_step_s",
+    "min_normal_speed_m_s", "min_radial_speed_m_s",
+    "min_distance_m", "min_radial_acceleration_m_s2",
+)
+
+
+def _check_numeric_value(value: Any, name: str) -> None:
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            _check_numeric_value(item, f"{name}[{idx}]")
+    else:
+        _check_finite_number(value, name)
+
+
+def validate_packet_and_result_numbers(packet: Any, report: Any) -> None:
+    """Validate scene, observation request, and result numeric fields against bool/nonfinite values."""
+    if not isinstance(packet, dict) or not isinstance(report, dict):
+        raise ValueError("packet and report must be JSON objects")
+    if not exact_json_equal(report.get("input"), packet):
+        raise AssertionError("native report input disagrees with retained packet")
+    validate_scene_numbers(packet.get("scene"))
+    obs_list = packet.get("observations", [])
+    if not isinstance(obs_list, list):
+        raise ValueError("packet.observations must be an array")
+    for i, req in enumerate(obs_list):
+        if not isinstance(req, dict):
+            raise ValueError(f"packet.observations[{i}] must be an object")
+        for key in _NUMERIC_OBS_FIELDS:
+            if key in req:
+                _check_numeric_value(req[key], f"packet.observations[{i}].{key}")
+    res_list = report.get("results", [])
+    if not isinstance(res_list, list):
+        raise ValueError("report.results must be an array")
+    for i, row in enumerate(res_list):
+        if not isinstance(row, dict):
+            raise ValueError(f"report.results[{i}] must be an object")
+        for key in ("position_m", "from_m", "to_m", "time_s", "sample_index", "test_charge_C", "test_mass_kg"):
+            if key in row and row[key] is not None:
+                _check_numeric_value(row[key], f"report.results[{i}].{key}")
+        if row.get("status") == "ok" and "value" in row and row["value"] is not None:
+            _check_numeric_value(row["value"], f"report.results[{i}].value")
+
+
 def protect_report_output(path: str | Path) -> Path:
     """Run shared saved-evidence preflight without importing the emfeeld package."""
     global _SAFETY_MOD
