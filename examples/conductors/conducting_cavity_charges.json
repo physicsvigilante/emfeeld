@@ -1,0 +1,63 @@
+{
+  "model_version": 1,
+  "kind": "conducting_cavity",
+  "cavity": {
+    "center_m": [0.0, 0.0, 0.0],
+    "inner_radius_m": 1.0,
+    "outer_radius_m": 1.5,
+    "boundary": "isolated_neutral"
+  },
+  "free_charges": [
+    {
+      "id": "q_off",
+      "position_m": [0.5, 0.0, 0.0],
+      "charge_C": 2e-6
+    },
+    {
+      "id": "q_center",
+      "position_m": [0.0, 0.0, 0.0],
+      "charge_C": -1e-6
+    }
+  ],
+  "probes": [
+    {
+      "id": "inside_cavity",
+      "position_m": [0.0, 0.5, 0.0]
+    },
+    {
+      "id": "inside_metal",
+      "position_m": [1.25, 0.0, 0.0]
+    },
+    {
+      "id": "outside_shell",
+      "position_m": [0.0, 0.0, 3.0]
+    }
+  ],
+  "surface_probes": [
+    {
+      "id": "inner_near",
+      "surface": "inner",
+      "position_m": [1.0, 0.0, 0.0]
+    },
+    {
+      "id": "inner_far",
+      "surface": "inner",
+      "position_m": [-1.0, 0.0, 0.0]
+    },
+    {
+      "id": "outer_top",
+      "surface": "outer",
+      "position_m": [0.0, 0.0, 1.5]
+    }
+  ],
+  "charge_force_observations": [
+    {
+      "id": "force_off",
+      "charge_id": "q_off"
+    },
+    {
+      "id": "force_center",
+      "charge_id": "q_center"
+    }
+  ]
+}
