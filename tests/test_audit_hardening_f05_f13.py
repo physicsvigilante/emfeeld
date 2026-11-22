@@ -421,3 +421,133 @@ def test_f12_and_f13_verification_strict_json_and_output_safety(tmp_path):
     assert proc.returncode != 0
     assert not sealed_child.exists()
     model_runs.inspect_run(run_dir)
+
+    # P2-4a: oversized integer outside finite float64 range is rejected by read_strict_json.
+    p_bigint = tmp_path / "bigint.json"
+    p_bigint.write_text('{"x": ' + ('9' * 341) + '}', encoding="utf-8")
+    with pytest.raises(ValueError, match="outside finite float64 range"):
+        strict_io.read_strict_json(p_bigint)
+
+    # P3: protect_report_output never initializes the emfeeld physics package.
+    probe_code = (
+        "import sys; sys.path.insert(0, r'" + str(ROOT / "verification") + "'); "
+        "import _strict_io; _strict_io.protect_report_output(r'" + str(tmp_path / "fresh.json") + "'); "
+        "assert 'emfeeld' not in sys.modules and 'emfeeld.fields' not in sys.modules"
+    )
+    proc_iso = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True)
+    assert proc_iso.returncode == 0, proc_iso.stderr
+
+
+def test_r2_p2_1_forged_complete_summary_on_failed_lorentz_energy_gate_rejected(tmp_path):
+    doc_a = _lorentz_doc(
+        electric=[
+            {"id": "e1", "type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]},
+            {"id": "e2", "type": "uniform", "field_N_C": [-1.0, 0.0, 0.0], "origin_m": [-1e20, 0.0, 0.0]},
+        ]
+    )
+    store, ref = _import_model(tmp_path, doc_a, ["b", "e1", "e2"], ["p"])
+    obs = [{"id": "K", "type": "trajectory_sample", "particle_id": "p", "quantity": "kinetic_energy", "sample_index": 1}]
+    sum_a, run_dir = _run(tmp_path, store, ref, obs, MOTION, "run-forged")
+    assert sum_a["status"] == "partial" and sum_a["energy_checks"]["p"]["passed"] is False
+
+    forged = dict(sum_a)
+    forged.update(
+        status="complete",
+        execution_complete=True,
+        numerical_checks_passed=True,
+        energy_drift_within_tolerance=True,
+        render_ready=True,
+    )
+    (run_dir / "summary.json").write_bytes(encode(forged))
+    (run_dir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_dir)}))
+    with pytest.raises(RevisionError, match="summary acceptance flags disagree"):
+        model_runs.inspect_run(run_dir)
+
+
+def test_r2_p2_2_sweep_proposal_target_mutation_rejected(tmp_path):
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_sweeps import go, setup_case
+
+    store, _, spec = setup_case(tmp_path)
+    rep = go(tmp_path, store, spec)
+    sweep_dir = tmp_path / "sweep-output"
+    prop_path = sweep_dir / "member-01/proposal.json"
+    prop = decode(prop_path.read_bytes())
+    prop["target_id"] = "background"
+    new_raw = encode(prop)
+    prop_path.write_bytes(new_raw)
+    summary_path = sweep_dir / "summary.json"
+    summary = decode(summary_path.read_bytes())
+    summary["members"][0]["proposal_sha256"] = sha256(new_raw)
+    summary_path.write_bytes(encode(summary))
+    (sweep_dir / "integrity.json").write_bytes(encode({"files": sweeps._inventory(sweep_dir)}))
+    with pytest.raises(RevisionError, match="proposal/decision disagrees"):
+        sweeps.inspect_sweep(sweep_dir)
+
+
+def test_r2_p2_3_result_metadata_coupling_and_unit_mutations_rejected(tmp_path):
+    # (a) Static electric force run: mutating test_charge_C or unit fails inspect_run.
+    scene = {
+        "schema_version": 1,
+        "title": "Force metadata",
+        "kind": "electric",
+        "sources": [{"type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]}],
+        "particles": [],
+        "bounds_m": [-2, 2, -2, 2, -2, 2],
+    }
+    d_e = tmp_path / "elec"
+    d_e.mkdir()
+    store_e, ref_e = _import_model(d_e, scene, ["e0"], [])
+    obs_e = [{"id": "F", "type": "force", "position_m": [0.0, 0.0, 0.0], "test_charge_C": 1.0}]
+    _, run_e = _run(d_e, store_e, ref_e, obs_e, STATIC, "force-run")
+    res_p = run_e / "native/result.json"
+    orig = res_p.read_bytes()
+    mut = decode(orig)
+    mut["results"][0]["test_charge_C"] = 2.0
+    res_p.write_bytes(encode(mut))
+    (run_e / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_e)}))
+    with pytest.raises(RevisionError, match="test_charge_C disagrees"):
+        model_runs.inspect_run(run_e)
+
+    mut_unit = decode(orig)
+    mut_unit["results"][0]["unit"] = "V"
+    res_p.write_bytes(encode(mut_unit))
+    (run_e / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_e)}))
+    with pytest.raises(RevisionError, match="unit disagrees"):
+        model_runs.inspect_run(run_e)
+
+    # (b) Lorentz run: mutating saved trajectory charge_C fails inspect_run.
+    d_l = tmp_path / "lor"
+    d_l.mkdir()
+    store_l, ref_l = _import_model(d_l, _lorentz_doc(b_vec=(0.0, 0.0, 1.0)), ["b"], ["p"])
+    obs_l = [{"id": "pos", "type": "trajectory_sample", "particle_id": "p", "quantity": "position", "sample_index": 1}]
+    _, run_l = _run(d_l, store_l, ref_l, obs_l, MOTION, "lor-run")
+    res_l = run_l / "native/result.json"
+    mut_l = decode(res_l.read_bytes())
+    mut_l["trajectories"][0]["charge_C"] = 2.0
+    res_l.write_bytes(encode(mut_l))
+    (run_l / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_l)}))
+    with pytest.raises(RevisionError, match="particle metadata disagrees"):
+        model_runs.inspect_run(run_l)
+
+
+def test_r2_p2_4_check_sweep_runs_rejects_boolean_coordinate_in_scene(tmp_path):
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_sweeps import go, setup_case
+
+    store, _, spec = setup_case(tmp_path)
+    go(tmp_path, store, spec)
+    sweep_dir = tmp_path / "sweep-output"
+    # Replace a 0.0 coordinate in baseline packet and echoed result input with JSON false.
+    for rel in ("baseline/native/packet.json", "baseline/native/result.json"):
+        p = sweep_dir / rel
+        data = decode(p.read_bytes())
+        target_scene = data["scene"] if "scene" in data else data["input"]["scene"]
+        target_scene["sources"][0]["center_m"][0] = False
+        p.write_bytes(encode(data))
+
+    spec_mod = importlib.util.spec_from_file_location("check_sweep_runs_t1", ROOT / "verification/check_sweep_runs.py")
+    checker = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(checker)
+    with pytest.raises(ValueError, match="finite non-boolean JSON number"):
+        checker.verify(sweep_dir, "T1")

@@ -14,7 +14,7 @@ from scipy.optimize import brentq
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _strict_io import protect_report_output, read_strict_json, write_report_json
+from _strict_io import protect_report_output, read_strict_json, validate_scene_numbers, write_report_json
 
 
 def check(directory):
@@ -28,8 +28,11 @@ def check(directory):
     for kind in ('electric','gravity'):
         for revision in ('root','source-hypothesis','launch-hypothesis'):
             base=directory/kind/(revision+'-motion')/'native'
-            scene=read_strict_json(base/'packet.json')['scene']
+            packet=read_strict_json(base/'packet.json');scene=packet['scene']
             native=read_strict_json(base/'result.json')
+            if native.get('input')!=packet:
+                raise AssertionError(f'native report input disagrees with retained packet: {base}')
+            validate_scene_numbers(scene)
             out={r['id']:r for r in native['results']}
             probe=scene['particles'][0]['position_m'];probe=np.array(probe)
             if kind=='electric':

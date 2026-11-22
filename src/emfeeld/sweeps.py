@@ -270,9 +270,20 @@ def inspect_sweep(output):
         member_dir = output / f'member-{i:02d}'
         proposal_raw = (member_dir / 'proposal.json').read_bytes()
         proposal = decode(proposal_raw)
+        proposal_digest = sha256(proposal_raw)
+        expected_proposal = {
+            'proposal_version': 1, 'proposal_id': ident, 'revision_id': ident,
+            'parent': spec['parent'], 'category': spec['category'],
+            'target_id': spec['target_id'], 'expected_role': spec['expected_role'],
+            'property': spec['property'], 'expected_value': spec['expected_value'],
+            'value': expected_value, 'scenario_intent': spec['scenario_intent'],
+            'provenance': spec['provenance'],
+        }
         decision = decode((member_dir / 'decision.json').read_bytes())
-        if (member.get('proposal_sha256') != sha256(proposal_raw)
-                or proposal.get('value') != expected_value
+        if (member.get('proposal_sha256') != proposal_digest
+                or proposal != expected_proposal
+                or decision.get('proposal_sha256') != proposal_digest
+                or decision.get('proposal_id') != ident
                 or member.get('decision') != decision.get('status')
                 or member.get('reference') != decision.get('reference')):
             raise RevisionError('sweep_integrity', f'member {i} proposal/decision disagrees with retained files')

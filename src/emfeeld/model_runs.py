@@ -9,8 +9,10 @@ import argparse
 from copy import deepcopy
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 from .output_safety import protect_saved_evidence
@@ -56,6 +58,70 @@ def _potential_gauge_signature(revision: dict) -> dict[str, tuple]:
         elif stype == 'plane':
             sig[sid] = ('plane', tuple(float(x) for x in props['origin_m']))
     return sig
+
+
+def _evaluate_lorentz_energy_checks(packet: dict, report: dict, max_drift_limit: float) -> tuple[dict, bool]:
+    """Run shared energy.check_energy_balance on saved Lorentz trajectory arrays (no integration)."""
+    from .energy import check_energy_balance
+    from .lorentz_dynamics import validate_model as validate_lorentz_model
+
+    _, electric_model, _, _ = validate_lorentz_model(packet)
+    energy_checks = {}
+    drift_ok = True
+    for tr in report.get('trajectories', []):
+        if tr.get('status') != 'ok':
+            energy_checks[tr['id']] = {'status': tr.get('status', 'error'), 'passed': False}
+            drift_ok = False
+            continue
+        pos_arr = np.asarray(tr['position_m'], dtype=float)
+        vel_arr = np.asarray(tr['velocity_m_s'], dtype=float)
+        kin_arr = np.asarray(tr['kinetic_J'], dtype=float)
+        pot_arr = np.asarray(tr['potential_J'], dtype=float)
+        stationary_zero_force = False
+        if np.all(vel_arr == 0.0) and np.all(pos_arr == pos_arr[0]):
+            if tr['charge_C'] == 0.0 or electric_model is None:
+                stationary_zero_force = True
+            else:
+                try:
+                    e0 = electric_model.field(pos_arr[0])
+                    stationary_zero_force = bool(np.all(e0 == 0.0))
+                except Exception:
+                    stationary_zero_force = False
+        traj_view = SimpleNamespace(
+            position_m=pos_arr, velocity_m_s=vel_arr,
+            kinetic_J=kin_arr, potential_J=pot_arr,
+        )
+        try:
+            chk = check_energy_balance(
+                traj_view, float(max_drift_limit), stationary_zero_force=stationary_zero_force
+            )
+            energy_checks[tr['id']] = {
+                'status': chk['status'],
+                'passed': chk['passed'],
+                'normalized_residual': chk['normalized_residual'],
+                'resolution_ratio': chk['resolution_ratio'],
+            }
+            if not chk['passed']:
+                drift_ok = False
+        except (FloatingPointError, ValueError) as exc:
+            energy_checks[tr['id']] = {'status': 'unresolved_precision', 'passed': False, 'reason': str(exc)}
+            drift_ok = False
+    return energy_checks, drift_ok
+
+
+def _expected_observation_unit(kind: str, req: dict) -> str | None:
+    rtype = req.get('type')
+    if rtype == 'field':
+        return 'N/C' if kind == 'electric' else 'm/s^2'
+    if rtype in ('potential', 'potential_difference'):
+        return 'V' if kind == 'electric' else 'J/kg'
+    if rtype == 'force':
+        return 'N'
+    if rtype == 'trajectory_sample':
+        from .trajectory_samples import QUANTITIES
+        info = QUANTITIES.get(req.get('quantity'))
+        return info[0] if info is not None else None
+    return None
 
 
 def _extract_lorentz_observations(report: dict, investigation: dict) -> list[dict]:
@@ -340,57 +406,16 @@ def execute(store_path, reference_path, investigation_path, analysis_path, prese
             }
             complete = not result['unfulfilled_requests'] and result['numerical_checks_passed']
         elif revision['kind'] == 'lorentz_motion':
-            from types import SimpleNamespace
-            from .energy import check_energy_balance
-            from .lorentz_dynamics import evaluate as evaluate_lorentz, validate_model as validate_lorentz_model
+            from .lorentz_dynamics import evaluate as evaluate_lorentz
             packet_bytes = encode(packet)
             put(native_dir/'packet.json', packet_bytes)
             report = evaluate_lorentz(packet_bytes)
             put(native_dir/'result.json', encode(report))
             obs_rows = _extract_lorentz_observations(report, inv)
             put(native_dir/'observations.json', encode({'input_sha256': report['input_sha256'], 'results': obs_rows}))
-            max_drift_limit = float(analysis['checks']['max_normalized_energy_drift'])
-            _, electric_model, _, _ = validate_lorentz_model(packet)
-            energy_checks = {}
-            drift_ok = True
-            for tr in report['trajectories']:
-                if tr['status'] != 'ok':
-                    energy_checks[tr['id']] = {'status': tr['status'], 'passed': False}
-                    drift_ok = False
-                    continue
-                pos_arr = np.asarray(tr['position_m'], dtype=float)
-                vel_arr = np.asarray(tr['velocity_m_s'], dtype=float)
-                kin_arr = np.asarray(tr['kinetic_J'], dtype=float)
-                pot_arr = np.asarray(tr['potential_J'], dtype=float)
-                stationary_zero_force = False
-                if np.all(vel_arr == 0.0) and np.all(pos_arr == pos_arr[0]):
-                    if tr['charge_C'] == 0.0 or electric_model is None:
-                        stationary_zero_force = True
-                    else:
-                        try:
-                            e0 = electric_model.field(pos_arr[0])
-                            stationary_zero_force = bool(np.all(e0 == 0.0))
-                        except Exception:
-                            stationary_zero_force = False
-                traj_view = SimpleNamespace(
-                    position_m=pos_arr, velocity_m_s=vel_arr,
-                    kinetic_J=kin_arr, potential_J=pot_arr,
-                )
-                try:
-                    chk = check_energy_balance(
-                        traj_view, max_drift_limit, stationary_zero_force=stationary_zero_force
-                    )
-                    energy_checks[tr['id']] = {
-                        'status': chk['status'],
-                        'passed': chk['passed'],
-                        'normalized_residual': chk['normalized_residual'],
-                        'resolution_ratio': chk['resolution_ratio'],
-                    }
-                    if not chk['passed']:
-                        drift_ok = False
-                except (FloatingPointError, ValueError) as exc:
-                    energy_checks[tr['id']] = {'status': 'unresolved_precision', 'passed': False, 'reason': str(exc)}
-                    drift_ok = False
+            energy_checks, drift_ok = _evaluate_lorentz_energy_checks(
+                packet, report, float(analysis['checks']['max_normalized_energy_drift'])
+            )
             unfulfilled = {r['id']: r['status'] for r in obs_rows if r['status'] != 'ok'}
             checks_ok = (report['status'] == 'ok') and drift_ok
             complete = not unfulfilled and checks_ok
@@ -460,8 +485,9 @@ def inspect_run(output, *, expected_reference=None):
     if summary['status'] == 'rejected':
         return run, revision, summary, None
     inv = decode((output/'investigation.json').read_bytes())
+    analysis = decode((output/'analysis.json').read_bytes())
     packet, mapping = lower(revision, inv,
-                            decode((output/'analysis.json').read_bytes()), decode((output/'presentation.json').read_bytes()))
+                            analysis, decode((output/'presentation.json').read_bytes()))
     packet_raw = (output/'native/packet.json').read_bytes()
     if packet != decode(packet_raw) or mapping != decode((output/'mapping.json').read_bytes()):
         raise RevisionError('wrong_revision', 'native input or physical ID mapping belongs to another revision')
@@ -476,23 +502,62 @@ def inspect_run(output, *, expected_reference=None):
                     or any(p.get('probe_id') != q['id'] or p.get('position_m') != q['position_m']
                            for p, q in zip(probes, expected_probes))):
                 raise RevisionError('wrong_revision', 'native magnetic probes disagree with generated packet')
-            if summary.get('request_statuses') != {p['probe_id']: p['status'] for p in probes}:
-                raise RevisionError('wrong_revision', 'summary request_statuses disagree with native probes')
+            expected_statuses = {p['probe_id']: p['status'] for p in probes}
+            expected_unfulfilled = {p['probe_id']: p['status'] for p in probes if p['status'] != 'ok'}
+            expected_complete = (report.get('status') == 'ok') and not expected_unfulfilled
+            if (summary.get('request_statuses') != expected_statuses
+                    or summary.get('unfulfilled_requests') != expected_unfulfilled
+                    or summary.get('numerical_checks_passed') != (report.get('status') == 'ok')
+                    or summary.get('execution_complete') != expected_complete
+                    or summary.get('status') != ('complete' if expected_complete else 'partial')):
+                raise RevisionError('wrong_revision', 'summary acceptance flags disagree with native probes')
         else:
             trajectories = report.get('trajectories')
             expected_particles = packet['particles']
-            if (not isinstance(trajectories, list) or len(trajectories) != len(expected_particles)
-                    or any(t.get('id') != p['id'] for t, p in zip(trajectories, expected_particles))):
+            if not isinstance(trajectories, list) or len(trajectories) != len(expected_particles):
                 raise RevisionError('wrong_revision', 'native lorentz trajectories disagree with generated packet')
+            for tr, part in zip(trajectories, expected_particles):
+                if (not isinstance(tr, dict)
+                        or tr.get('id') != part['id']
+                        or tr.get('mass_kg') != part['mass_kg']
+                        or tr.get('charge_C') != part['charge_C']):
+                    raise RevisionError('wrong_revision', 'native lorentz particle metadata disagrees with generated packet')
+                if tr.get('status') == 'ok':
+                    times = tr.get('time_s')
+                    pos = tr.get('position_m')
+                    vel = tr.get('velocity_m_s')
+                    if (not isinstance(times, list) or len(times) != packet['time']['samples']
+                            or times[0] != 0.0
+                            or not math.isclose(float(times[-1]), float(packet['time']['duration_s']), rel_tol=0.0, abs_tol=1e-12)
+                            or not isinstance(pos, list) or pos[0] != [float(x) for x in part['position_m']]
+                            or not isinstance(vel, list) or vel[0] != [float(x) for x in part['velocity_m_s']]):
+                        raise RevisionError('wrong_revision', 'native lorentz time grid or initial state disagrees with generated packet')
             recorded_obs = decode((output/'native/observations.json').read_bytes())
             expected_obs = {'input_sha256': report['input_sha256'], 'results': _extract_lorentz_observations(report, inv)}
             if recorded_obs != expected_obs:
                 raise RevisionError('wrong_revision', 'recorded lorentz observations disagree with native results')
-            if summary.get('request_statuses') != {r['id']: r['status'] for r in recorded_obs['results']}:
-                raise RevisionError('wrong_revision', 'summary request_statuses disagree with lorentz observations')
+            expected_energy_checks, expected_drift_ok = _evaluate_lorentz_energy_checks(
+                packet, report, float(analysis['checks']['max_normalized_energy_drift'])
+            )
+            expected_statuses = {r['id']: r['status'] for r in recorded_obs['results']}
+            expected_unfulfilled = {r['id']: r['status'] for r in recorded_obs['results'] if r['status'] != 'ok'}
+            expected_checks_ok = (report.get('status') == 'ok') and expected_drift_ok
+            expected_complete = (not expected_unfulfilled) and expected_checks_ok
+            if (summary.get('request_statuses') != expected_statuses
+                    or summary.get('unfulfilled_requests') != expected_unfulfilled
+                    or summary.get('energy_checks') != expected_energy_checks
+                    or summary.get('energy_drift_within_tolerance') != expected_drift_ok
+                    or summary.get('numerical_checks_passed') != expected_checks_ok
+                    or summary.get('execution_complete') != expected_complete
+                    or summary.get('render_ready') != expected_complete
+                    or summary.get('status') != ('complete' if expected_complete else 'partial')):
+                raise RevisionError('wrong_revision', 'summary acceptance flags disagree with native lorentz energy/trajectory checks')
     else:
         if report['input'] != packet:
             raise RevisionError('wrong_revision', 'native results belong to another generated packet')
+        kind = packet['scene']['kind']
+        if 'kind' in report and report['kind'] != kind:
+            raise RevisionError('wrong_revision', 'native result kind disagrees with generated packet')
         results = report.get('results')
         expected_obs = packet['observations']
         if not isinstance(results, list) or len(results) != len(expected_obs):
@@ -504,6 +569,22 @@ def inspect_run(output, *, expected_reference=None):
                 raise RevisionError('wrong_revision', 'field result location disagrees with generated packet')
             if 'from_m' in req and (row.get('from_m') != req['from_m'] or row.get('to_m') != req['to_m']):
                 raise RevisionError('wrong_revision', 'field result location endpoints disagree with generated packet')
+            if req['type'] == 'force':
+                coupling_key = 'test_charge_C' if kind == 'electric' else 'test_mass_kg'
+                if row.get(coupling_key) != req[coupling_key]:
+                    raise RevisionError('wrong_revision', f'native force {coupling_key} disagrees with generated packet')
+            if req['type'] == 'trajectory_sample':
+                if (row.get('particle_index') != req['particle_index']
+                        or row.get('quantity') != req['quantity']):
+                    raise RevisionError('wrong_revision', 'native trajectory_sample metadata disagrees with generated packet')
+                if 'sample_index' in req and row.get('status') == 'ok' and row.get('sample_index') != req['sample_index']:
+                    raise RevisionError('wrong_revision', 'native trajectory_sample sample_index disagrees with generated packet')
+            if req['type'] == 'trajectory_event':
+                if row.get('particle_index') != req['particle_index']:
+                    raise RevisionError('wrong_revision', 'native trajectory_event particle_index disagrees with generated packet')
+            expected_unit = _expected_observation_unit(kind, req)
+            if expected_unit is not None and 'unit' in row and row['unit'] != expected_unit:
+                raise RevisionError('wrong_revision', 'native result unit disagrees with generated packet')
         if summary.get('request_statuses') != {r['id']: r['status'] for r in results}:
             raise RevisionError('wrong_revision', 'summary request_statuses disagree with native results')
     return run, revision, summary, report
