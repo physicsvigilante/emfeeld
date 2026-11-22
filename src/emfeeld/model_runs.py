@@ -464,6 +464,19 @@ def execute(store_path, reference_path, investigation_path, analysis_path, prese
     return summary
 
 
+def _exact_json_equal(a, b):
+    """Type-aware JSON equality that never conflates bool with int/float."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_exact_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_exact_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    return type(a) is type(b) and a == b
+
+
 def inspect_run(output, *, expected_reference=None):
     """Verify saved bindings and re-lower data only; never integrates or uses latest."""
     output = Path(output)
@@ -489,7 +502,8 @@ def inspect_run(output, *, expected_reference=None):
     packet, mapping = lower(revision, inv,
                             analysis, decode((output/'presentation.json').read_bytes()))
     packet_raw = (output/'native/packet.json').read_bytes()
-    if packet != decode(packet_raw) or mapping != decode((output/'mapping.json').read_bytes()):
+    if (not _exact_json_equal(packet, decode(packet_raw))
+            or not _exact_json_equal(mapping, decode((output/'mapping.json').read_bytes()))):
         raise RevisionError('wrong_revision', 'native input or physical ID mapping belongs to another revision')
     report = decode((output/'native/result.json').read_bytes())
     if revision['kind'] in ('static_magnetic_field', 'lorentz_motion'):
@@ -499,16 +513,19 @@ def inspect_run(output, *, expected_reference=None):
             probes = report.get('probes')
             expected_probes = packet['probes']
             if (not isinstance(probes, list) or len(probes) != len(expected_probes)
-                    or any(p.get('probe_id') != q['id'] or p.get('position_m') != q['position_m']
+                    or any(not isinstance(p, dict) or p.get('probe_id') != q['id']
+                           or not _exact_json_equal(p.get('position_m'), q['position_m'])
                            for p, q in zip(probes, expected_probes))):
                 raise RevisionError('wrong_revision', 'native magnetic probes disagree with generated packet')
             expected_statuses = {p['probe_id']: p['status'] for p in probes}
             expected_unfulfilled = {p['probe_id']: p['status'] for p in probes if p['status'] != 'ok'}
-            expected_complete = (report.get('status') == 'ok') and not expected_unfulfilled
+            expected_num_ok = report.get('status') == 'ok'
+            expected_complete = expected_num_ok and not expected_unfulfilled
             if (summary.get('request_statuses') != expected_statuses
                     or summary.get('unfulfilled_requests') != expected_unfulfilled
-                    or summary.get('numerical_checks_passed') != (report.get('status') == 'ok')
-                    or summary.get('execution_complete') != expected_complete
+                    or summary.get('numerical_checks_passed') is not expected_num_ok
+                    or summary.get('render_ready') is not False
+                    or summary.get('execution_complete') is not expected_complete
                     or summary.get('status') != ('complete' if expected_complete else 'partial')):
                 raise RevisionError('wrong_revision', 'summary acceptance flags disagree with native probes')
         else:
@@ -519,8 +536,8 @@ def inspect_run(output, *, expected_reference=None):
             for tr, part in zip(trajectories, expected_particles):
                 if (not isinstance(tr, dict)
                         or tr.get('id') != part['id']
-                        or tr.get('mass_kg') != part['mass_kg']
-                        or tr.get('charge_C') != part['charge_C']):
+                        or not _exact_json_equal(tr.get('mass_kg'), part['mass_kg'])
+                        or not _exact_json_equal(tr.get('charge_C'), part['charge_C'])):
                     raise RevisionError('wrong_revision', 'native lorentz particle metadata disagrees with generated packet')
                 if tr.get('status') == 'ok':
                     times = tr.get('time_s')
@@ -530,19 +547,22 @@ def inspect_run(output, *, expected_reference=None):
                     pot = tr.get('potential_J')
                     expected_times = np.linspace(0.0, float(packet['time']['duration_s']), int(packet['time']['samples']))
                     if (not isinstance(times, list) or len(times) != len(expected_times)
-                            or any(type(t) not in (int, float) for t in times)
-                            or times[0] != 0.0
-                            or not np.allclose(np.asarray(times, dtype=float), expected_times, rtol=0.0, atol=1e-12)
+                            or any(type(t) not in (int, float) for t in times)):
+                        raise RevisionError('wrong_revision', 'native lorentz time grid or initial state disagrees with generated packet')
+                    times_arr = np.asarray(times, dtype=float)
+                    if (not np.all(np.isfinite(times_arr))
+                            or not np.all(np.diff(times_arr) > 0.0)
+                            or not np.array_equal(times_arr, expected_times)
                             or not isinstance(pos, list) or len(pos) != len(expected_times)
-                            or pos[0] != [float(x) for x in part['position_m']]
+                            or not _exact_json_equal(pos[0], [float(x) for x in part['position_m']])
                             or not isinstance(vel, list) or len(vel) != len(expected_times)
-                            or vel[0] != [float(x) for x in part['velocity_m_s']]
+                            or not _exact_json_equal(vel[0], [float(x) for x in part['velocity_m_s']])
                             or not isinstance(kin, list) or len(kin) != len(expected_times)
                             or not isinstance(pot, list) or len(pot) != len(expected_times)):
                         raise RevisionError('wrong_revision', 'native lorentz time grid or initial state disagrees with generated packet')
             recorded_obs = decode((output/'native/observations.json').read_bytes())
             expected_obs = {'input_sha256': report['input_sha256'], 'results': _extract_lorentz_observations(report, inv)}
-            if recorded_obs != expected_obs:
+            if not _exact_json_equal(recorded_obs, expected_obs):
                 raise RevisionError('wrong_revision', 'recorded lorentz observations disagree with native results')
             expected_energy_checks, expected_drift_ok = _evaluate_lorentz_energy_checks(
                 packet, report, float(analysis['checks']['max_normalized_energy_drift'])
@@ -553,19 +573,31 @@ def inspect_run(output, *, expected_reference=None):
             expected_complete = (not expected_unfulfilled) and expected_checks_ok
             if (summary.get('request_statuses') != expected_statuses
                     or summary.get('unfulfilled_requests') != expected_unfulfilled
-                    or summary.get('energy_checks') != expected_energy_checks
-                    or summary.get('energy_drift_within_tolerance') != expected_drift_ok
-                    or summary.get('numerical_checks_passed') != expected_checks_ok
-                    or summary.get('execution_complete') != expected_complete
-                    or summary.get('render_ready') != expected_complete
+                    or not _exact_json_equal(summary.get('energy_checks'), expected_energy_checks)
+                    or summary.get('energy_drift_within_tolerance') is not expected_drift_ok
+                    or summary.get('numerical_checks_passed') is not expected_checks_ok
+                    or summary.get('execution_complete') is not expected_complete
+                    or summary.get('render_ready') is not expected_complete
                     or summary.get('status') != ('complete' if expected_complete else 'partial')):
                 raise RevisionError('wrong_revision', 'summary acceptance flags disagree with native lorentz energy/trajectory checks')
     else:
-        if report['input'] != packet:
+        if not _exact_json_equal(report.get('input'), packet):
             raise RevisionError('wrong_revision', 'native results belong to another generated packet')
         kind = packet['scene']['kind']
         if report.get('kind') != kind:
             raise RevisionError('wrong_revision', 'native result kind disagrees with generated packet')
+        native = output / 'native'
+        nested = native / 'integrity.json'
+        if nested.is_file():
+            saved_nested = decode(nested.read_bytes())
+            actual_nested = {p.name: sha256(p.read_bytes()) for p in native.iterdir()
+                             if p.is_file() and p.name != 'integrity.json'}
+            if (not isinstance(saved_nested, dict)
+                    or not _exact_json_equal(saved_nested.get('files'), actual_nested)
+                    or saved_nested.get('scene_sha256') != report.get('scene_sha256')):
+                raise RevisionError('invalid_native_run', 'nested native inventory or scene SHA mismatch')
+        elif analysis['mode'] == 'trajectory' or not packet['scene']['particles']:
+            raise RevisionError('invalid_native_run', 'captured run lacks required native inventory')
         results = report.get('results')
         expected_obs = packet['observations']
         if not isinstance(results, list) or len(results) != len(expected_obs):
@@ -574,22 +606,24 @@ def inspect_run(output, *, expected_reference=None):
             if (not isinstance(row, dict) or row.get('id') != req['id']
                     or row.get('type') != req['type'] or row.get('kind') != kind):
                 raise RevisionError('wrong_revision', 'native result identity or type disagrees with generated packet')
-            if 'position_m' in req and row.get('position_m') != req['position_m']:
+            if 'position_m' in req and not _exact_json_equal(row.get('position_m'), req['position_m']):
                 raise RevisionError('wrong_revision', 'field result location disagrees with generated packet')
-            if 'from_m' in req and (row.get('from_m') != req['from_m'] or row.get('to_m') != req['to_m']):
+            if 'from_m' in req and (not _exact_json_equal(row.get('from_m'), req['from_m'])
+                                    or not _exact_json_equal(row.get('to_m'), req['to_m'])):
                 raise RevisionError('wrong_revision', 'field result location endpoints disagree with generated packet')
             if req['type'] == 'force':
                 coupling_key = 'test_charge_C' if kind == 'electric' else 'test_mass_kg'
-                if row.get(coupling_key) != req[coupling_key]:
+                if not _exact_json_equal(row.get(coupling_key), req[coupling_key]):
                     raise RevisionError('wrong_revision', f'native force {coupling_key} disagrees with generated packet')
             if req['type'] == 'trajectory_sample':
-                if (row.get('particle_index') != req['particle_index']
+                if (not _exact_json_equal(row.get('particle_index'), req['particle_index'])
                         or row.get('quantity') != req['quantity']):
                     raise RevisionError('wrong_revision', 'native trajectory_sample metadata disagrees with generated packet')
-                if 'sample_index' in req and row.get('status') == 'ok' and row.get('sample_index') != req['sample_index']:
+                if ('sample_index' in req and row.get('status') == 'ok'
+                        and not _exact_json_equal(row.get('sample_index'), req['sample_index'])):
                     raise RevisionError('wrong_revision', 'native trajectory_sample sample_index disagrees with generated packet')
             if req['type'] == 'trajectory_event':
-                if row.get('particle_index') != req['particle_index']:
+                if not _exact_json_equal(row.get('particle_index'), req['particle_index']):
                     raise RevisionError('wrong_revision', 'native trajectory_event particle_index disagrees with generated packet')
             expected_unit = _expected_observation_unit(kind, req)
             if expected_unit is not None:
@@ -605,17 +639,31 @@ def inspect_run(output, *, expected_reference=None):
         }
         if analysis['mode'] == 'trajectory' or not packet['scene']['particles']:
             checks_rec = decode((output/'native/checks.json').read_bytes())
-            expected_num_ok = all(bool(c.get('passed')) for c in checks_rec.get('trajectory_checks', []))
-            expected_render_ready = bool(checks_rec.get('render_ready'))
+            if not isinstance(checks_rec, dict) or checks_rec.get('scene_sha256') != report.get('scene_sha256'):
+                raise RevisionError('invalid_native_run', 'native checks metadata disagrees with scene')
+            traj_checks = checks_rec.get('trajectory_checks')
+            expected_particles = packet['scene']['particles']
+            if not isinstance(traj_checks, list) or len(traj_checks) != len(expected_particles):
+                raise RevisionError('invalid_native_run', 'native trajectory_checks count disagrees with scene particles')
+            for i, check in enumerate(traj_checks):
+                if (not isinstance(check, dict)
+                        or type(check.get('particle_index')) is not int
+                        or check['particle_index'] != i
+                        or type(check.get('passed')) is not bool):
+                    raise RevisionError('invalid_native_run', 'malformed native trajectory check record')
+            expected_num_ok = all(c['passed'] for c in traj_checks)
+            if type(checks_rec.get('render_ready')) is not bool or (checks_rec['render_ready'] and not expected_num_ok):
+                raise RevisionError('invalid_native_run', 'native checks render_ready flag is invalid')
+            expected_render_ready = checks_rec['render_ready']
         else:
             expected_num_ok = True
             expected_render_ready = False
         expected_complete = (not expected_unfulfilled) and expected_num_ok
         if (summary.get('request_statuses') != expected_statuses
                 or summary.get('unfulfilled_requests') != expected_unfulfilled
-                or summary.get('numerical_checks_passed') != expected_num_ok
-                or summary.get('render_ready') != expected_render_ready
-                or summary.get('execution_complete') != expected_complete
+                or summary.get('numerical_checks_passed') is not expected_num_ok
+                or summary.get('render_ready') is not expected_render_ready
+                or summary.get('execution_complete') is not expected_complete
                 or summary.get('status') != ('complete' if expected_complete else 'partial')):
             raise RevisionError('wrong_revision', 'summary acceptance flags disagree with native results')
     return run, revision, summary, report

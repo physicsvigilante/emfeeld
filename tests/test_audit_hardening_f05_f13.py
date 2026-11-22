@@ -6,6 +6,7 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -505,14 +506,14 @@ def test_r2_p2_3_result_metadata_coupling_and_unit_mutations_rejected(tmp_path):
     mut = decode(orig)
     mut["results"][0]["test_charge_C"] = 2.0
     res_p.write_bytes(encode(mut))
-    (run_e / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_e)}))
+    _reseal_nested_and_outer(run_e)
     with pytest.raises(RevisionError, match="test_charge_C disagrees"):
         model_runs.inspect_run(run_e)
 
     mut_unit = decode(orig)
     mut_unit["results"][0]["unit"] = "V"
     res_p.write_bytes(encode(mut_unit))
-    (run_e / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_e)}))
+    _reseal_nested_and_outer(run_e)
     with pytest.raises(RevisionError, match="unit disagrees"):
         model_runs.inspect_run(run_e)
 
@@ -652,7 +653,7 @@ def test_r3_p2_4_missing_required_unit_rejected_and_comparisons_fail_closed(tmp_
     mut = decode(res_p.read_bytes())
     del mut["results"][0]["unit"]
     res_p.write_bytes(encode(mut))
-    (run_dir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_dir)}))
+    _reseal_nested_and_outer(run_dir)
     with pytest.raises(RevisionError, match="unit disagrees"):
         model_runs.inspect_run(run_dir)
 
@@ -677,3 +678,175 @@ def test_r3_p2_5_sweep_boolean_zero_member_value_rejected(tmp_path):
     (sweep_dir / "integrity.json").write_bytes(encode({"files": sweeps._inventory(sweep_dir)}))
     with pytest.raises(RevisionError, match="identity or value disagrees"):
         sweeps.inspect_sweep(sweep_dir)
+
+
+def _reseal_nested_and_outer(run_dir):
+    native = run_dir / "native"
+    nested = native / "integrity.json"
+    if nested.is_file():
+        old = decode(nested.read_bytes())
+        files = {p.name: sha256(p.read_bytes()) for p in sorted(native.iterdir())
+                 if p.is_file() and p.name != "integrity.json"}
+        nested.write_bytes(encode({"files": files, "scene_sha256": old["scene_sha256"]}))
+    (run_dir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_dir)}))
+
+
+def test_r4_p2_1_short_duration_lorentz_duplicate_time_rejected(tmp_path):
+    doc = _lorentz_doc(
+        electric=[{"id": "e0", "type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]}],
+        b_vec=(0.0, 0.0, 1.0),
+    )
+    doc["time"] = {"duration_s": 1e-11, "samples": 11}
+    store, ref = _import_model(tmp_path, doc, ["b", "e0"], ["p"])
+    obs = [{"id": "final_pos", "type": "trajectory_sample", "particle_id": "p", "quantity": "position", "sample_index": 10}]
+    analysis = {
+        "analysis_version": 1,
+        "id": "short-lorentz",
+        "mode": "trajectory",
+        "duration_s": 1e-11,
+        "samples": 11,
+        "checks": {
+            "position_atol_m": 1e-6,
+            "velocity_atol_m_s": 1e-6,
+            "rtol": 1e-6,
+            "max_normalized_energy_drift": 1e-4,
+        },
+    }
+    summary, run_dir = _run(tmp_path, store, ref, obs, analysis, "short-lorentz")
+    assert summary["status"] == "complete"
+
+    res_p = run_dir / "native/result.json"
+    res = decode(res_p.read_bytes())
+    res["trajectories"][0]["time_s"][5] = res["trajectories"][0]["time_s"][4]
+    res_p.write_bytes(encode(res))
+    (run_dir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_dir)}))
+    with pytest.raises(RevisionError, match="time grid"):
+        model_runs.inspect_run(run_dir)
+
+
+def test_r4_p2_2_deleted_trajectory_checks_and_magnetic_render_ready_rejected(tmp_path):
+    # Witness A: deleted trajectory_checks on a 1-particle electric trajectory run.
+    scene = {
+        "schema_version": 1,
+        "title": "Traj checks binding",
+        "kind": "electric",
+        "sources": [{"type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]}],
+        "particles": [{
+            "mass_kg": 1.0,
+            "charge_C": 1.0,
+            "position_m": [0.0, 0.0, 0.0],
+            "velocity_m_s": [0.0, 0.0, 0.0],
+        }],
+        "duration_s": 1.0,
+        "bounds_m": [-5, 5, -5, 5, -5, 5],
+    }
+    store, ref = _import_model(tmp_path, scene, ["e0"], ["p0"])
+    obs = [{"id": "E", "type": "field", "position_m": [0.0, 0.0, 0.0]}]
+    analysis = {
+        "analysis_version": 1,
+        "id": "traj",
+        "mode": "trajectory",
+        "duration_s": 1.0,
+        "samples": 11,
+        "checks": {
+            "position_atol_m": 1e-6,
+            "velocity_atol_m_s": 1e-6,
+            "rtol": 1e-6,
+            "max_normalized_energy_drift": 1e-4,
+        },
+    }
+    summary, run_dir = _run(tmp_path, store, ref, obs, analysis, "traj-run")
+    assert summary["status"] == "complete"
+    checks_p = run_dir / "native/checks.json"
+    checks = decode(checks_p.read_bytes())
+    checks["trajectory_checks"] = []
+    checks_p.write_bytes(encode(checks))
+    # Outer-only reseal fails on nested native inventory.
+    (run_dir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_dir)}))
+    with pytest.raises(RevisionError, match="nested native inventory"):
+        model_runs.inspect_run(run_dir)
+    # Even if nested inventory is also resealed, missing trajectory_checks fails.
+    _reseal_nested_and_outer(run_dir)
+    with pytest.raises(RevisionError, match="trajectory_checks count disagrees"):
+        model_runs.inspect_run(run_dir)
+
+    # Legitimate zero-particle static run still passes inspect_run.
+    empty_scene = {
+        "schema_version": 1,
+        "title": "Zero particle static",
+        "kind": "electric",
+        "sources": [{"type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]}],
+        "particles": [],
+        "bounds_m": [-2, 2, -2, 2, -2, 2],
+    }
+    d_zero = tmp_path / "zero"
+    d_zero.mkdir()
+    store0, ref0 = _import_model(d_zero, empty_scene, ["e0"], [])
+    s0, r0 = _run(d_zero, store0, ref0, obs, STATIC, "zero-run")
+    assert s0["status"] == "complete"
+    model_runs.inspect_run(r0)
+
+    # Witness B: static_magnetic_field run with summary.render_ready forged to True.
+    mag_doc = {
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [{"id": "b0", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 1.0]}],
+        "probes": [{"id": "B0", "position_m": [0.0, 0.0, 0.0]}],
+    }
+    d_mag = tmp_path / "mag"
+    d_mag.mkdir()
+    mstore, mref = _import_model(d_mag, mag_doc, ["b0"], [])
+    mobs = [{"id": "B0", "type": "magnetic_field", "position_m": [0.0, 0.0, 0.0]}]
+    msum, mrun = _run(d_mag, mstore, mref, mobs, STATIC, "mag-run")
+    assert msum["status"] == "complete"
+    assert msum["render_ready"] is False
+    msum_p = mrun / "summary.json"
+    mdata = decode(msum_p.read_bytes())
+    mdata["render_ready"] = True
+    msum_p.write_bytes(encode(mdata))
+    (mrun / "integrity.json").write_bytes(encode({"files": model_runs._inventory(mrun)}))
+    with pytest.raises(RevisionError, match="summary acceptance flags disagree"):
+        model_runs.inspect_run(mrun)
+
+
+def test_r4_p2_3_legacy_run_boolean_zero_packet_and_result_rejected(tmp_path):
+    scene = {
+        "schema_version": 1,
+        "title": "Boolean zero guard",
+        "kind": "electric",
+        "sources": [{"type": "uniform", "field_N_C": [0.0, 0.0, 1.0], "origin_m": [0.0, 0.0, 0.0]}],
+        "particles": [{
+            "mass_kg": 1.0,
+            "charge_C": 1.0,
+            "position_m": [0.0, 0.0, 0.0],
+            "velocity_m_s": [0.0, 0.0, 0.0],
+        }],
+        "duration_s": 1.0,
+        "bounds_m": [-5, 5, -5, 5, -5, 5],
+    }
+    store, ref = _import_model(tmp_path, scene, ["e0"], ["p0"])
+    obs = [{"id": "E0", "type": "field", "position_m": [1.0, 0.0, 0.0]}]
+    _, run_dir = _run(tmp_path, store, ref, obs, STATIC, "bool-zero-base")
+
+    # Case A: packet.json + result.json.input replaces 0.0 with False.
+    run_a = tmp_path / "bool-packet"
+    shutil.copytree(run_dir, run_a)
+    pkt = decode((run_a / "native/packet.json").read_bytes())
+    pkt["scene"]["sources"][0]["field_N_C"][0] = False
+    (run_a / "native/packet.json").write_bytes(encode(pkt))
+    res = decode((run_a / "native/result.json").read_bytes())
+    res["input"]["scene"]["sources"][0]["field_N_C"][0] = False
+    (run_a / "native/result.json").write_bytes(encode(res))
+    (run_a / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_a)}))
+    with pytest.raises(RevisionError, match="native input"):
+        model_runs.inspect_run(run_a)
+
+    # Case B: result.json.results[0].position_m[1] replaces 0.0 with False.
+    run_b = tmp_path / "bool-pos"
+    shutil.copytree(run_dir, run_b)
+    res_b = decode((run_b / "native/result.json").read_bytes())
+    res_b["results"][0]["position_m"][1] = False
+    (run_b / "native/result.json").write_bytes(encode(res_b))
+    (run_b / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_b)}))
+    with pytest.raises(RevisionError, match="location disagrees"):
+        model_runs.inspect_run(run_b)
