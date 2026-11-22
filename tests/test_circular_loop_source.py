@@ -13,7 +13,7 @@ from scipy.constants import mu_0
 from emfeeld.capabilities import get_capabilities
 from emfeeld.circular_loop_source import CircularCurrentLoop
 from emfeeld.cli import main as cli_main
-from emfeeld.lorentz_dynamics import evaluate as evaluate_lorentz
+from emfeeld.lorentz_dynamics import _total_magnetic_field, evaluate as evaluate_lorentz
 from emfeeld.lorentz_presentation import prepare_from_report
 from emfeeld.magnetic_probes import evaluate as evaluate_magnetic
 from emfeeld.wire_magnetism import WireAxisError
@@ -420,6 +420,48 @@ def test_far_field_higher_order_dipole_null_and_two_loop_cancellation():
     assert rep_cancel_plus_wire["status"] == "ok"
     b_wire_exp = mu_0 * 1e-6 / (2.0 * math.pi * 20.0)
     assert math.isclose(rep_cancel_plus_wire["probes"][0]["total_B_T"][2], b_wire_exp, rel_tol=1e-13)
+
+
+def test_lorentz_motion_cancelled_dipole_octupole_field_and_trajectory():
+    # Round 6 P2: lorentz_dynamics._total_magnetic_field and full trajectory integration must
+    # preserve the nonzero octupole field of cancelled-dipole concentric loops.
+    loops = [
+        CircularCurrentLoop(center_m=(0, 0, 0), normal=(0, 0, 1), radius_m=1e-8, current_A=4.0),
+        CircularCurrentLoop(center_m=(0, 0, 0), normal=(0, 0, 1), radius_m=2e-8, current_A=-1.0),
+    ]
+    b = _total_magnetic_field(loops, (100000.0, 0.0, 100000.0))
+    assert math.isclose(b[0], 3.123902065480144e-64, rel_tol=1e-12)
+    assert b[1] == 0.0
+    assert math.isclose(b[2], -8.122145370248375e-64, rel_tol=1e-12)
+
+    # Full short lorentz_motion trajectory: initial v=(0,1,0), q=1, m=1e-70 =>
+    # a0 = (q/m)(v x B) = (-8.12214537e6, 0, -3.12390207e6) m/s^2.
+    # Over dt = 1e-8 s (constant B to 1e-13), final v_x ~ -8.122e-2 m/s, v_z ~ -3.124e-2 m/s.
+    dt = 1e-8
+    rep = evaluate_lorentz(json.dumps({
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {"id": "inner", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 1e-8, "current_A": 4.0},
+            {"id": "outer", "type": "circular_current_loop", "center_m": [0, 0, 0], "normal": [0, 0, 1], "radius_m": 2e-8, "current_A": -1.0},
+        ],
+        "electric_sources": [],
+        "particles": [
+            {"id": "ion", "mass_kg": 1e-70, "charge_C": 1.0, "position_m": [100000.0, 0.0, 100000.0], "velocity_m_s": [0.0, 1.0, 0.0]},
+        ],
+        "time": {"duration_s": dt, "samples": 11},
+    }).encode("utf-8"))
+    assert rep["status"] == "ok"
+    tr = rep["trajectories"][0]
+    assert tr["status"] == "ok"
+    vf = tr["final_velocity_m_s"]
+    b_mag = float(np.linalg.norm(b))
+    omega = 1.0 * b_mag / 1e-70
+    b_hat = b / b_mag
+    v0 = np.array([0.0, 1.0, 0.0])
+    # Exact cyclotron rotation (v0 perp B, B constant to 1e-13 over 1e-8 m displacement)
+    v_exp = v0 * math.cos(omega * dt) + np.cross(v0, b_hat) * math.sin(omega * dt)
+    assert np.allclose(vf, v_exp, rtol=1e-8, atol=1e-12)
 
 
 def test_resolved_filament_gap_translation_invariance():
