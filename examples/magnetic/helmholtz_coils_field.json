@@ -1,0 +1,36 @@
+{
+  "model_version": 1,
+  "kind": "static_magnetic_field",
+  "sources": [
+    {
+      "id": "helmholtz_bottom",
+      "type": "circular_current_loop",
+      "center_m": [0.0, 0.0, -0.5],
+      "normal": [0.0, 0.0, 1.0],
+      "radius_m": 1.0,
+      "current_A": 5.0
+    },
+    {
+      "id": "helmholtz_top",
+      "type": "circular_current_loop",
+      "center_m": [0.0, 0.0, 0.5],
+      "normal": [0.0, 0.0, 1.0],
+      "radius_m": 1.0,
+      "current_A": 5.0
+    }
+  ],
+  "probes": [
+    {
+      "id": "midpoint",
+      "position_m": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "near_mid_axial",
+      "position_m": [0.0, 0.0, 0.1]
+    },
+    {
+      "id": "off_axis",
+      "position_m": [0.4, 0.3, 0.2]
+    }
+  ]
+}

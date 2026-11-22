@@ -215,10 +215,12 @@ def get_capabilities() -> dict:
                           'example': 'examples/magnetic/test_charge_force.json'},
             'sources': {kind: ['id', 'type', *keys] for kind, (_, keys) in MAGNETIC_SOURCE_TYPES.items()},
             'finite_segment_note': 'A single finite_straight_wire_segment gives one straight filament Biot-Savart contribution; compose segments into a closed loop for steady DC current continuity.',
+            'circular_loop_note': 'circular_current_loop computes the exact analytic off-axis and on-axis Biot-Savart field of an ideal thin circular filament (right-hand rule around normal) via high-precision elliptic integrals.',
             'probe': ['id', 'position_m'], 'positions': 'world Cartesian metres',
             'output': 'per-source and total magnetic field vectors in tesla; unavailable totals are null',
             'example': 'examples/magnetic/two_wires.json',
             'square_loop_example': 'examples/magnetic/square_loop_field.json',
+            'helmholtz_example': 'examples/magnetic/helmholtz_coils_field.json',
         },
         'lorentz_motion': {
             'model_version': 1,

@@ -20,9 +20,17 @@ import scipy
 from scipy.constants import c, epsilon_0, mu_0
 from scipy.integrate import solve_ivp
 
+from .circular_loop_source import CircularCurrentLoop
 from .dynamics import Particle, Trajectory
 from .fields import DomainError, Field, Superposition, scalar
-from .magnetic_probes import SOURCE_TYPES, UniformMagneticField, _component_sum, _keys, _records
+from .magnetic_probes import (
+    SOURCE_TYPES,
+    UniformMagneticField,
+    _component_sum,
+    _keys,
+    _records,
+    _refine_cancelled_loop_total,
+)
 from .observations import ID_PATTERN
 from .scene import source_from_dict
 from .wire_magnetism import (
@@ -77,7 +85,10 @@ def _total_magnetic_field(magnetic_sources, position):
         vectors.append(vec)
     try:
         total = [_component_sum(comp) for comp in zip(*vectors)]
-    except OverflowError as exc:
+        if len(vectors) > 1 and any(isinstance(src, CircularCurrentLoop) for src in magnetic_sources):
+            tagged = [(f"m{i}", src) for i, src in enumerate(magnetic_sources)]
+            total = _refine_cancelled_loop_total(tagged, pos, None, total, vectors)
+    except (OverflowError, ValueError) as exc:
         raise FloatingPointError("unrepresentable total magnetic field") from exc
     if not all(math.isfinite(x) for x in total):
         raise FloatingPointError("nonfinite total magnetic field")

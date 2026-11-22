@@ -1,5 +1,6 @@
 """Static magnetic source composition and point probes, in world coordinates."""
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from fractions import Fraction
 import hashlib
 import json
@@ -12,6 +13,7 @@ from scipy.constants import c, epsilon_0, mu_0
 from .fields import DomainError
 from .scene import source_from_dict
 
+from .circular_loop_source import CircularCurrentLoop, _dec_to_float_checked as _loop_dec_to_float
 from .observations import ID_PATTERN
 from .wire_magnetism import InfiniteStraightWire, WireAxisError, _float_token, _no_duplicate_pairs, _number, _vec
 from .wire_segment import FiniteStraightWireSegment
@@ -27,10 +29,14 @@ class UniformMagneticField:
     def field_at(self, position_m):
         return self.B_T
 
+    def field_at_decimal(self, exact_point, min_prec: int = 64):
+        return tuple(Decimal.from_float(float(x)) for x in self.B_T)
+
 
 SOURCE_TYPES = {
     "infinite_straight_wire": (InfiniteStraightWire, ("origin_m", "axis_direction", "current_A")),
     "finite_straight_wire_segment": (FiniteStraightWireSegment, ("start_m", "end_m", "current_A")),
+    "circular_current_loop": (CircularCurrentLoop, ("center_m", "normal", "radius_m", "current_A")),
     "uniform_magnetic_field": (UniformMagneticField, ("B_T",)),
 }
 
@@ -61,6 +67,121 @@ def _component_sum(values):
     except OverflowError:
         # An intermediate sum may overflow even if the final sum is finite.
         return float(sum(map(Fraction.from_float, values)))
+
+
+def _canonical_loop_key(loop: CircularCurrentLoop) -> tuple:
+    """Exact algebraic equivalence key for coincident, collinear-normal circular loops."""
+    c_frac = tuple(Fraction(x) for x in loop.center_m)
+    r_frac = Fraction(loop.radius_m)
+    n_frac = tuple(Fraction(x) for x in loop.normal)
+    # Normalize normal vector rationally by its first nonzero coordinate (preserving exact direction & sign).
+    for comp in n_frac:
+        if comp != 0:
+            sign = 1 if comp > 0 else -1
+            scale = abs(comp)
+            canon_n = tuple(x / scale for x in n_frac)
+            if sign < 0:
+                canon_n = tuple(-x for x in canon_n)
+            return (c_frac, r_frac, canon_n), sign
+    return (c_frac, r_frac, n_frac), 1
+
+
+def _algebraically_cancel_sources(active_pairs: list[tuple], axis: int) -> list[tuple]:
+    """Remove provably exact-zero source groups (coincident collinear loops and exact-zero uniforms)."""
+    loop_groups: dict[tuple, list[tuple[CircularCurrentLoop, float, int]]] = {}
+    uniforms: list[tuple[UniformMagneticField, float]] = []
+    others: list[tuple] = []
+    for src, val in active_pairs:
+        if isinstance(src, CircularCurrentLoop):
+            key, sign = _canonical_loop_key(src)
+            loop_groups.setdefault(key, []).append((src, val, sign))
+        elif isinstance(src, UniformMagneticField):
+            uniforms.append((src, val))
+        else:
+            others.append((src, val))
+    remaining = list(others)
+    for items in loop_groups.values():
+        net_i = sum((Fraction(src.current_A) * sign for src, _, sign in items), Fraction(0))
+        if net_i != 0:
+            remaining.extend((src, val) for src, val, _ in items)
+    if uniforms:
+        net_u = sum((Fraction.from_float(u.B_T[axis]) for u, _ in uniforms), Fraction(0))
+        if net_u != 0:
+            remaining.extend(uniforms)
+    return remaining
+
+
+def _refine_cancelled_loop_total(sources, position, exact_position, float_totals, vectors):
+    """Refine cancelled multi-source magnetic totals involving CircularCurrentLoop."""
+    axes_to_refine: dict[int, list] = {}
+    reconstructed_axes: dict[int, float] = {}
+    for axis, (tot, comp) in enumerate(zip(float_totals, zip(*vectors))):
+        # Skip axes with no nonzero CircularCurrentLoop contribution BEFORE any magnitude math.
+        active_pairs = [(src, v) for (_, src), v in zip(sources, comp) if v != 0.0]
+        if not active_pairs or not any(isinstance(src, CircularCurrentLoop) for src, _ in active_pairs):
+            continue
+        mag_frac = sum((abs(Fraction.from_float(v)) for _, v in active_pairs), Fraction(0))
+        if abs(Fraction.from_float(tot)) * 2 >= mag_frac:
+            continue
+        reduced = _algebraically_cancel_sources(active_pairs, axis)
+        if not reduced:
+            reconstructed_axes[axis] = 0.0
+            continue
+        if len(reduced) == 1:
+            reconstructed_axes[axis] = reduced[0][1]
+            continue
+        surv_tot = _component_sum([v for _, v in reduced])
+        surv_mag = sum((abs(Fraction.from_float(v)) for _, v in reduced), Fraction(0))
+        if abs(Fraction.from_float(surv_tot)) * 2 >= surv_mag:
+            reconstructed_axes[axis] = surv_tot
+            continue
+        if all(hasattr(src, "field_at_decimal") for src, _ in reduced):
+            axes_to_refine[axis] = [src for src, _ in reduced]
+        else:
+            # Non-decimal surviving source present: evaluate ULP budget strictly over surviving sources.
+            ulp_err = sum((Fraction.from_float(math.ulp(abs(v))) for _, v in reduced), Fraction(0))
+            if surv_tot == 0.0 or ulp_err * 100_000_000 > abs(Fraction.from_float(surv_tot)):
+                raise ValueError("unresolved_total_field_cancellation")
+            reconstructed_axes[axis] = surv_tot
+    if not axes_to_refine and not reconstructed_axes:
+        return float_totals
+
+    out = list(float_totals)
+    for ax, val in reconstructed_axes.items():
+        out[ax] = val
+    if not axes_to_refine:
+        return out
+
+    pt_exact = (
+        tuple(exact_position)
+        if exact_position is not None
+        else tuple(Fraction(float(x)) for x in position)
+    )
+    resolved: dict[int, float] = {}
+    for prec in (128, 256, 512):
+        pending = [ax for ax in axes_to_refine if ax not in resolved]
+        if not pending:
+            break
+        cache: dict[int, tuple[Decimal, Decimal, Decimal]] = {}
+        with localcontext() as ctx:
+            ctx.prec = prec
+            scale = Decimal(10) ** (prec - 20)
+            for ax in pending:
+                dec_vals = []
+                for src in axes_to_refine[ax]:
+                    key = id(src)
+                    if key not in cache:
+                        cache[key] = src.field_at_decimal(pt_exact, min_prec=prec)
+                    dec_vals.append(cache[key][ax])
+                tot_d = sum(dec_vals, Decimal(0))
+                mag_d = sum((abs(v) for v in dec_vals), Decimal(0))
+                if tot_d != 0 and abs(tot_d) * scale >= mag_d:
+                    resolved[ax] = _loop_dec_to_float(tot_d)
+    if len(resolved) != len(axes_to_refine):
+        raise ValueError("unresolved_total_field_cancellation")
+    for ax, val in resolved.items():
+        out[ax] = val
+    return out
 
 
 def _probe(ident, position, sources, *, electric=False, exact_position=None):
@@ -101,9 +222,16 @@ def _probe(ident, position, sources, *, electric=False, exact_position=None):
         row["status"] = "ok"
     else:
         try:
-            row[total_key] = [_component_sum(component) for component in zip(*vectors)]
+            totals = [_component_sum(component) for component in zip(*vectors)]
+            if (
+                not electric
+                and len(vectors) > 1
+                and any(isinstance(src, CircularCurrentLoop) for _, src in sources)
+            ):
+                totals = _refine_cancelled_loop_total(sources, position, exact_position, totals, vectors)
+            row[total_key] = totals
             row["status"] = "ok"
-        except OverflowError:
+        except (OverflowError, ValueError):
             row.update(status="numerical_error", reason="unrepresentable_total_field")
     return row
 
