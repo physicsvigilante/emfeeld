@@ -259,3 +259,104 @@ def test_f04_unrepresentable_nonzero_kinetic_energy_raises():
         kinetic_energy_array(m, np.array([[0.5, 0.0, 0.0]]))
     # Truly zero velocity still returns 0.0 cleanly.
     assert kinetic_energy_array(m, np.array([[0.0, 0.0, 0.0]])).tolist() == [0.0]
+
+
+# ---------------------------------------------------------------------------
+# PR #87 Round 2 regressions (F03 P2-1, P2-2 + F02 segment/mixed cancellation)
+# ---------------------------------------------------------------------------
+
+def test_r2_p2_1_line_potential_one_ulp_and_power_of_two_boundaries():
+    from decimal import Decimal, localcontext
+    from fractions import Fraction
+
+    # Witness 1: adjacent float above r0 = 1.9 (not a power of two).
+    r0 = 1.9
+    rho_up = math.nextafter(r0, math.inf)
+    got_up = float(InfiniteLine("electric", 1e-9, reference_radius=r0).potential([rho_up, 0.0, 0.0]))
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ratio_f = Fraction(rho_up) / Fraction(r0)
+        ln_exact = (Decimal(ratio_f.numerator) / Decimal(ratio_f.denominator)).ln()
+        expected_up = float(Decimal(-2) * Decimal.from_float(K) * Decimal.from_float(1e-9) * ln_exact)
+    assert math.isclose(got_up, expected_up, rel_tol=1e-14, abs_tol=0.0)
+
+    # Witness 2: adjacent float below power-of-two boundary r0 = 1.0.
+    r0_pow2 = 1.0
+    rho_down = math.nextafter(r0_pow2, 0.0)
+    got_down = float(InfiniteLine("electric", 1e-9, reference_radius=r0_pow2).potential([rho_down, 0.0, 0.0]))
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ratio_f2 = Fraction(rho_down) / Fraction(r0_pow2)
+        ln_exact2 = (Decimal(ratio_f2.numerator) / Decimal(ratio_f2.denominator)).ln()
+        expected_down = float(Decimal(-2) * Decimal.from_float(K) * Decimal.from_float(1e-9) * ln_exact2)
+    assert math.isclose(got_down, expected_down, rel_tol=1e-14, abs_tol=0.0)
+
+
+def test_r2_p2_2_line_field_tilted_axis_extreme_scale_preserves_representable_x():
+    line = InfiniteLine("electric", 1e-100, direction=(1e-250, 0.0, 1.0))
+    got = line.field([0.0, 1e-100, 1e-100])
+    expected_ex = -2.0 * K * 1e-250
+    expected_ey = 2.0 * K
+    assert math.isclose(float(got[0]), expected_ex, rel_tol=1e-13, abs_tol=0.0)
+    assert math.isclose(float(got[1]), expected_ey, rel_tol=1e-13, abs_tol=0.0)
+    assert float(got[2]) == 0.0
+
+
+def test_r2_f02_finite_segment_symmetry_and_mixed_wire_uniform_cancellation():
+    # (a) Symmetric pair of finite segments cancels x-component to exact zero while retaining z.
+    seg_model = {
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {
+                "id": "s_right",
+                "type": "finite_straight_wire_segment",
+                "start_m": [1.0, -1.0, 0.0],
+                "end_m": [1.0, 1.0, 0.0],
+                "current_A": 5.0,
+            },
+            {
+                "id": "s_left",
+                "type": "finite_straight_wire_segment",
+                "start_m": [-1.0, 1.0, 0.0],
+                "end_m": [-1.0, -1.0, 0.0],
+                "current_A": 5.0,
+            },
+        ],
+        "probes": [{"id": "axis", "position_m": [0.0, 0.0, 1.0]}],
+    }
+    seg_rep = evaluate_magnetic(json.dumps(seg_model).encode("utf-8"))
+    assert seg_rep["status"] == "ok"
+    b_seg = seg_rep["probes"][0]["total_B_T"]
+    assert b_seg[0] == 0.0
+    assert b_seg[1] == 0.0
+    assert b_seg[2] > 0.0
+
+    # (b) Mixed-type cancellation: infinite wire + nearly cancelling uniform magnetic field.
+    b_wire = mu_0 * 10.0 / (2.0 * math.pi * 1.0)
+    b_unif = -math.nextafter(b_wire, math.inf)
+    mixed_model = {
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {
+                "id": "w",
+                "type": "infinite_straight_wire",
+                "origin_m": [0.0, 0.0, 0.0],
+                "axis_direction": [0.0, 0.0, 1.0],
+                "current_A": 10.0,
+            },
+            {
+                "id": "u",
+                "type": "uniform_magnetic_field",
+                "B_T": [0.0, b_unif, 0.0],
+            },
+        ],
+        "probes": [{"id": "p", "position_m": [1.0, 0.0, 0.0]}],
+    }
+    mixed_rep = evaluate_magnetic(json.dumps(mixed_model).encode("utf-8"))
+    assert mixed_rep["status"] == "ok"
+    total_by = mixed_rep["probes"][0]["total_B_T"][1]
+    # Wire field at 128-digit precision minus nextafter(b_wire, +inf) is strictly negative and ~ -1 ULP.
+    assert total_by < 0.0
+    assert abs(total_by) <= 2.0 * math.ulp(b_wire)
