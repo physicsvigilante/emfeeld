@@ -360,3 +360,63 @@ def test_r2_f02_finite_segment_symmetry_and_mixed_wire_uniform_cancellation():
     # Wire field at 128-digit precision minus nextafter(b_wire, +inf) is strictly negative and ~ -1 ULP.
     assert total_by < 0.0
     assert abs(total_by) <= 2.0 * math.ulp(b_wire)
+
+
+# ---------------------------------------------------------------------------
+# PR #87 Round 3 regressions (pre-geometry exact fallback & V3 strict errstate)
+# ---------------------------------------------------------------------------
+
+def test_r3_p2_1_micro_radius_off_axis_and_v3_strict_errstate_line_field():
+    from emfeeld.fields import DomainError
+
+    # Witness A: direct API off-axis probe where float np.cross underflows to 0.
+    line_a = InfiniteLine("electric", 1e-300, direction=(1e-250, 0.0, 1.0))
+    got_a = line_a.field([0.0, 0.0, 1e-100])
+    # Exact: 2*K*1e-300 * (-1e-350, 0, 1e-600) / 1e-700 = (-2*K*1e50, 0, 2*K*1e-200).
+    assert math.isclose(float(got_a[0]), -2.0 * K * 1e50, rel_tol=1e-13, abs_tol=0.0)
+    assert float(got_a[1]) == 0.0
+    assert math.isclose(float(got_a[2]), 2.0 * K * 1e-200, rel_tol=1e-13, abs_tol=0.0)
+
+    # Exact-path singularity guard still rejects points genuinely on the axis.
+    with pytest.raises(DomainError, match="singular on its axis"):
+        line_a.field([0.0, 0.0, 0.0])
+
+    # Witness B: works under strict np.errstate(all="raise") AND in full V3 electromagnetic composition.
+    line_b = InfiniteLine("electric", 1e-300, direction=(1e-150, 0.0, 1.0))
+    probe_b = [0.0, 1e-200, 1e-200]
+    with np.errstate(all="raise"):
+        got_b = line_b.field(probe_b)
+    expected_bx = -2.0 * K * 1e-250
+    expected_by = 2.0 * K * 1e-100
+    assert math.isclose(float(got_b[0]), expected_bx, rel_tol=1e-13, abs_tol=0.0)
+    assert math.isclose(float(got_b[1]), expected_by, rel_tol=1e-13, abs_tol=0.0)
+    assert float(got_b[2]) == 0.0
+
+    v3_packet = {
+        "model_version": 3,
+        "kind": "static_electromagnetic_field",
+        "sources": [
+            {"id": "b0", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 0.0]},
+        ],
+        "electric_sources": [
+            {
+                "id": "line0",
+                "type": "line",
+                "charge_per_m_C_m": 1e-300,
+                "reference_radius_m": 1.0,
+                "center_m": [0.0, 0.0, 0.0],
+                "direction": [1e-150, 0.0, 1.0],
+            },
+        ],
+        "probes": [{"id": "p", "position_m": probe_b}],
+        "force_observations": [
+            {"id": "f0", "probe_id": "p", "charge_C": 1.0, "velocity_m_s": [0.0, 0.0, 0.0]},
+        ],
+    }
+    v3_rep = evaluate_magnetic(json.dumps(v3_packet).encode("utf-8"))
+    assert v3_rep["status"] == "ok"
+    e_probe = v3_rep["electric_probes"][0]
+    assert e_probe["status"] == "ok"
+    assert math.isclose(e_probe["total_E_N_C"][0], expected_bx, rel_tol=1e-13, abs_tol=0.0)
+    assert math.isclose(e_probe["total_E_N_C"][1], expected_by, rel_tol=1e-13, abs_tol=0.0)
+    assert e_probe["total_E_N_C"][2] == 0.0

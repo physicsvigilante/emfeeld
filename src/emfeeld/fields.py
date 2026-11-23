@@ -2,7 +2,6 @@
 from dataclasses import dataclass
 from fractions import Fraction
 import math
-from fractions import Fraction
 from typing import Protocol
 import numpy as np
 from scipy.constants import G, epsilon_0
@@ -109,7 +108,7 @@ def _radial_field(kind, strength, displacement, distance):
 
 
 def _line_field_exact_point(kind, strength, center, direction, point):
-    """Exact-rational 2*k*lambda*(a x (d x a))/|d x a|^2 for extreme-scale/tilted line probes."""
+    """Exact-rational 2*k*lambda*(a x (d x a))/|d x a|^2 with exact near-axis guard."""
     dx = Fraction(float(point[0])) - Fraction(float(center[0]))
     dy = Fraction(float(point[1])) - Fraction(float(center[1]))
     dz = Fraction(float(point[2])) - Fraction(float(center[2]))
@@ -118,8 +117,20 @@ def _line_field_exact_point(kind, strength, center, direction, point):
     cy = dz * ax - dx * az
     cz = dx * ay - dy * ax
     cross_sq = cx * cx + cy * cy + cz * cz
-    if cross_sq == 0:
-        raise DomainError("line-source field is singular on its axis")
+    # Preserve the established near-axis / singularity guard in exact arithmetic.
+    g2 = Fraction(_gamma(2))
+    g16 = Fraction(_gamma(16))
+    err = tuple(g2 * (abs(Fraction(float(pi))) + abs(Fraction(float(ci)))) for pi, ci in zip(point, center))
+    ad = (abs(dx), abs(dy), abs(dz))
+    aa = (abs(ax), abs(ay), abs(az))
+    ce = (
+        g16 * (ad[1] * aa[2] + ad[2] * aa[1]) + (err[1] * aa[2] + err[2] * aa[1]),
+        g16 * (ad[2] * aa[0] + ad[0] * aa[2]) + (err[2] * aa[0] + err[0] * aa[2]),
+        g16 * (ad[0] * aa[1] + ad[1] * aa[0]) + (err[0] * aa[1] + err[1] * aa[0]),
+    )
+    ce_sq = ce[0] * ce[0] + ce[1] * ce[1] + ce[2] * ce[2]
+    if cross_sq == 0 or cross_sq <= ce_sq:
+        raise DomainError("line-source field is singular on its axis; on boundary or numerically unresolved")
     px = ay * cz - az * cy
     py = az * cx - ax * cz
     pz = ax * cy - ay * cx
@@ -373,27 +384,34 @@ class InfiniteLine(Source):
         if not self.strength:
             return np.zeros_like(positions(points))
         p = positions(points)
-        d, rho, uncertainty = self._geometry(p)
-        _reject_unresolved(rho, uncertainty, "line-source field is singular on its axis")
-        # Detect extreme-scale or tilted-axis products where np.cross(d, a) or
-        # np.cross(a, cross) can underflow/overflow a representable field component.
+        # Classify extreme-scale or tilted-axis points BEFORE float64 cross products
+        # so vulnerable points never suffer premature underflow/overflow or fail under
+        # strict enclosing np.errstate(all="raise") contexts (e.g. V3 composition).
         a_abs = np.abs(np.asarray(self.direction, dtype=float))
         a_nonzero = a_abs[a_abs > 0.0]
         a_min = min(float(np.min(a_nonzero)), 1.0) if a_nonzero.size else 1.0
         a_max = float(np.max(a_abs))
-        disp_abs = np.abs(p - self.center)
-        disp_max = np.max(disp_abs, axis=-1)
         with np.errstate(over="ignore", under="ignore"):
+            disp_abs = np.abs(p - self.center)
+            disp_max = np.max(disp_abs, axis=-1)
             disp_min = np.min(np.where(disp_abs > 0.0, disp_abs, np.inf), axis=-1)
-            vulnerable = (disp_min * a_min * a_min < 1e-290) | (disp_max * a_max > 1e140)
+            vulnerable = (
+                ~np.isfinite(disp_max)
+                | (disp_min * a_min * a_min < 1e-290)
+                | (disp_max * a_max > 1e140)
+            )
         if not np.any(vulnerable):
+            d, rho, uncertainty = self._geometry(p)
+            _reject_unresolved(rho, uncertainty, "line-source field is singular on its axis")
             return _line_field(self.kind, self.strength, d, rho)
         if p.ndim == 1:
             return _line_field_exact_point(self.kind, self.strength, self.center, self.direction, p)
         result = np.empty_like(p, dtype=float)
         safe = ~vulnerable
         if np.any(safe):
-            result[safe] = _line_field(self.kind, self.strength, d[safe], rho[safe])
+            d_s, rho_s, unc_s = self._geometry(p[safe])
+            _reject_unresolved(rho_s, unc_s, "line-source field is singular on its axis")
+            result[safe] = _line_field(self.kind, self.strength, d_s, rho_s)
         for idx in np.argwhere(vulnerable):
             key = tuple(idx)
             result[key] = _line_field_exact_point(self.kind, self.strength, self.center, self.direction, p[key])
