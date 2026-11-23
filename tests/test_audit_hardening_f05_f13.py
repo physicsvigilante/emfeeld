@@ -970,3 +970,72 @@ def test_r6_p2_npz_to_observation_mismatch_and_bad_zip_rejected(tmp_path):
     with pytest.raises(RevisionError, match="recorded trajectory archive invalid") as exc_zip:
         model_runs.inspect_run(run_badzip)
     assert exc_zip.value.code == "invalid_native_run"
+
+    # Witness C (R6 P3): tampered echoed selection metadata on an ok trajectory_sample row is rejected.
+    run_sel = tmp_path / "traj-selection-tampered"
+    shutil.copytree(run_dir, run_sel)
+    res_p = run_sel / "native/result.json"
+    res_data = decode(res_p.read_bytes())
+    res_data["results"][0]["selection"]["sample_index"] = 0
+    res_p.write_bytes(encode(res_data))
+    _reseal_nested_and_outer(run_sel)
+    with pytest.raises(RevisionError, match="selection disagrees") as exc_sel:
+        model_runs.inspect_run(run_sel)
+    assert exc_sel.value.code == "invalid_native_run"
+
+
+def test_r7_p2_partial_run_npz_to_ok_observation_mismatch_rejected(tmp_path):
+    import numpy as np
+
+    scene = {
+        "schema_version": 1,
+        "title": "Partial run NPZ binding",
+        "kind": "electric",
+        "sources": [{"type": "uniform", "field_N_C": [0.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]}],
+        "particles": [{
+            "mass_kg": 1.0,
+            "charge_C": 1.0,
+            "position_m": [0.0, 0.0, 0.0],
+            "velocity_m_s": [1.0, 0.0, 0.0],
+        }],
+        "duration_s": 1.0,
+        "bounds_m": [-5, 5, -5, 5, -5, 5],
+    }
+    store, ref = _import_model(tmp_path, scene, ["e0"], ["p0"])
+    obs = [{
+        "id": "final_pos",
+        "type": "trajectory_sample",
+        "particle_id": "p0",
+        "quantity": "position",
+        "sample_index": 10,
+    }]
+    analysis = {
+        "analysis_version": 1,
+        "id": "partial-tight-energy",
+        "mode": "trajectory",
+        "duration_s": 1.0,
+        "samples": 11,
+        "checks": {
+            "position_atol_m": 1e-6,
+            "velocity_atol_m_s": 1e-6,
+            "rtol": 1e-6,
+            "max_normalized_energy_drift": 1e-20,
+        },
+    }
+    summary, run_dir = _run(tmp_path, store, ref, obs, analysis, "partial-run")
+    assert summary["status"] == "partial"
+    assert summary["render_ready"] is False
+    assert summary["request_statuses"]["final_pos"] == "ok"
+    model_runs.inspect_run(run_dir)
+
+    run_mut = tmp_path / "partial-run-mutated"
+    shutil.copytree(run_dir, run_mut)
+    npz_path = run_mut / "native/trajectories.npz"
+    with np.load(npz_path, allow_pickle=False) as data:
+        arrays = {k: data[k].copy() for k in data.files}
+    arrays["p0_position_m"][-1, 0] += 1.0
+    np.savez_compressed(npz_path, **arrays)
+    _reseal_nested_and_outer(run_mut)
+    with pytest.raises(RevisionError, match="trajectory_sample value disagrees") as exc_info:
+        model_runs.inspect_run(run_mut)
+    assert exc_info.value.code == "invalid_native_run"

@@ -465,8 +465,31 @@ def execute(store_path, reference_path, investigation_path, analysis_path, prese
     return summary
 
 
+def _validate_single_recorded_trajectory(scene_obj, particle, traj):
+    """Validate one particle's recorded NPZ arrays against scene grid and initial state."""
+    times = np.linspace(0.0, scene_obj.duration_s, scene_obj.samples)
+    shapes = ((scene_obj.samples,), (scene_obj.samples, 3), (scene_obj.samples, 3),
+              (scene_obj.samples,), (scene_obj.samples,))
+    for name, shape in zip(study.ARRAYS, shapes):
+        arr = np.asarray(getattr(traj, name))
+        if arr.shape != shape or not np.isfinite(arr).all():
+            raise ValueError(f'invalid recorded {name}')
+    if (not np.array_equal(traj.time_s, times)
+            or not np.array_equal(traj.position_m[0], particle.position_m)
+            or not np.array_equal(traj.velocity_m_s[0], particle.velocity_m_s)):
+        raise ValueError('recorded times or initial conditions do not match scene')
+
+
 def _verify_captured_trajectory_sample(traj, req, row):
     """Bind a successful trajectory_sample JSON row to its saved NPZ arrays without re-solving."""
+    if 'sample_index' in req:
+        expected_selection = {'sample_index': req['sample_index']}
+    else:
+        expected_selection = {'time_s': req['time_s'], 'time_selection': req['time_selection']}
+        if 'max_time_error_s' in req:
+            expected_selection['max_time_error_s'] = req['max_time_error_s']
+    if not _exact_json_equal(row.get('selection'), expected_selection):
+        raise RevisionError('invalid_native_run', 'recorded trajectory_sample selection disagrees with request')
     t = traj.time_s
     if 'sample_index' in req:
         selected = req['sample_index']
@@ -710,6 +733,10 @@ def inspect_run(output, *, expected_reference=None):
             if type(checks_rec.get('render_ready')) is not bool or (checks_rec['render_ready'] and not expected_num_ok):
                 raise RevisionError('invalid_native_run', 'native checks render_ready flag is invalid')
             expected_render_ready = checks_rec['render_ready']
+            ok_sample_pairs = [
+                (req, row) for req, row in zip(expected_obs, results)
+                if req['type'] == 'trajectory_sample' and row.get('status') == 'ok'
+            ]
             if expected_render_ready:
                 scene_obj, _ = packet_from_dict(packet)
                 expected_npz_keys = {f'p{i}_{k}' for i in range(len(scene_obj.particles)) for k in study.ARRAYS}
@@ -724,12 +751,39 @@ def inspect_run(output, *, expected_reference=None):
                             for i in range(len(scene_obj.particles))
                         )
                     study.validate_recorded(scene_obj, recorded_trajs)
-                    for req, row in zip(expected_obs, results):
-                        if req['type'] == 'trajectory_sample' and row.get('status') == 'ok':
-                            pidx = req['particle_index']
-                            if type(pidx) is not int or pidx < 0 or pidx >= len(recorded_trajs):
-                                raise RevisionError('invalid_native_run', 'recorded trajectory_sample particle_index out of range')
-                            _verify_captured_trajectory_sample(recorded_trajs[pidx], req, row)
+                    for req, row in ok_sample_pairs:
+                        pidx = req['particle_index']
+                        if type(pidx) is not int or pidx < 0 or pidx >= len(recorded_trajs):
+                            raise RevisionError('invalid_native_run', 'recorded trajectory_sample particle_index out of range')
+                        _verify_captured_trajectory_sample(recorded_trajs[pidx], req, row)
+                except RevisionError:
+                    raise
+                except (OSError, KeyError, ValueError, TypeError, zipfile.BadZipFile) as exc:
+                    raise RevisionError('invalid_native_run', f'recorded trajectory archive invalid: {exc}') from exc
+            elif ok_sample_pairs:
+                scene_obj, _ = packet_from_dict(packet)
+                needed_particles = []
+                for req, _ in ok_sample_pairs:
+                    pidx = req['particle_index']
+                    if type(pidx) is not int or pidx < 0 or pidx >= len(scene_obj.particles):
+                        raise RevisionError('invalid_native_run', 'recorded trajectory_sample particle_index out of range')
+                    if pidx not in needed_particles:
+                        needed_particles.append(pidx)
+                try:
+                    with open(native / 'trajectories.npz', 'rb') as fp, np.load(fp, allow_pickle=False) as archive:
+                        archive_files = set(archive.files)
+                        loaded_trajs = {}
+                        for pidx in needed_particles:
+                            part_keys = {f'p{pidx}_{k}' for k in study.ARRAYS}
+                            if not part_keys.issubset(archive_files):
+                                raise RevisionError('invalid_native_run', 'partial run trajectory archive missing arrays for ok trajectory_sample')
+                            if any(not np.issubdtype(archive[k].dtype, np.floating) for k in part_keys):
+                                raise RevisionError('invalid_native_run', 'recorded trajectory archive contains non-floating arrays')
+                            traj = study.Trajectory(**{k: archive[f'p{pidx}_{k}'].copy() for k in study.ARRAYS}, evaluations=0)
+                            _validate_single_recorded_trajectory(scene_obj, scene_obj.particles[pidx], traj)
+                            loaded_trajs[pidx] = traj
+                    for req, row in ok_sample_pairs:
+                        _verify_captured_trajectory_sample(loaded_trajs[req['particle_index']], req, row)
                 except RevisionError:
                     raise
                 except (OSError, KeyError, ValueError, TypeError, zipfile.BadZipFile) as exc:
