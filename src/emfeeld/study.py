@@ -239,19 +239,52 @@ def load_recorded(folder):
     return scene, tuple(trajectories)
 
 
-def _comparisons(a, b):
+def _comparisons(a, b, *, observation_ids=None, baseline_missing_status='not_available',
+                 variant_missing_status='not_available'):
+    a_rows = a.get('results', []) if isinstance(a, dict) else []
+    b_rows = b.get('results', []) if isinstance(b, dict) else []
+    a_by_id = {x['id']: x for x in a_rows if isinstance(x, dict) and 'id' in x}
+    b_by_id = {y['id']: y for y in b_rows if isinstance(y, dict) and 'id' in y}
+    if observation_ids is not None:
+        ordered_ids = list(observation_ids)
+    else:
+        ordered_ids = list(dict.fromkeys([*a_by_id.keys(), *b_by_id.keys()]))
     rows = []
-    for x, y in zip(a.get('results', []), b.get('results', [])):
-        row = {'id': x['id'], 'baseline_status': x['status'], 'variant_status': y['status'],
-               'comparison': 'not_available'}
-        if x['status'] == y['status'] == 'ok':
-            if 'value' in x and 'value' in y and x.get('unit') == y.get('unit'):
-                left, right = np.asarray(x['value']), np.asarray(y['value'])
+    for oid in ordered_ids:
+        x = a_by_id.get(oid)
+        y = b_by_id.get(oid)
+        row = {
+            'id': oid,
+            'baseline_status': x['status'] if x is not None else baseline_missing_status,
+            'variant_status': y['status'] if y is not None else variant_missing_status,
+            'comparison': 'not_available',
+        }
+        if x is not None and y is not None and x['status'] == y['status'] == 'ok':
+            if ('value' in x and 'value' in y
+                    and isinstance(x.get('unit'), str) and x.get('unit') == y.get('unit')):
+                left, right = np.asarray(x['value'], dtype=float), np.asarray(y['value'], dtype=float)
                 if left.shape == right.shape:
                     if x.get('time_s') != y.get('time_s'):
                         row['comparison'] = 'different_sample_times'; rows.append(row); continue
+                    if not (np.isfinite(left).all() and np.isfinite(right).all()):
+                        row.update(comparison='numerical_range_error', time_s=x.get('time_s'), unit=x['unit'],
+                                   difference=None, reason='nonfinite comparison operand')
+                        rows.append(row); continue
+                    try:
+                        with np.errstate(over='raise', invalid='raise'):
+                            diff = right - left
+                    except FloatingPointError:
+                        row.update(comparison='numerical_range_error', time_s=x.get('time_s'), unit=x['unit'],
+                                   baseline=x['value'], variant=y['value'], difference=None,
+                                   reason='difference overflows finite float64')
+                        rows.append(row); continue
+                    if not np.isfinite(diff).all():
+                        row.update(comparison='numerical_range_error', time_s=x.get('time_s'), unit=x['unit'],
+                                   baseline=x['value'], variant=y['value'], difference=None,
+                                   reason='difference overflows finite float64')
+                        rows.append(row); continue
                     row.update(comparison='variant_minus_baseline', time_s=x.get('time_s'), unit=x['unit'],
-                               baseline=x['value'], variant=y['value'], difference=(right-left).tolist())
+                               baseline=x['value'], variant=y['value'], difference=diff.tolist())
             elif 'state' in x and 'state' in y:
                 row.update(comparison='separate_event_states_not_equal_times',
                            baseline=x['state'], variant=y['state'], units=x['units'])

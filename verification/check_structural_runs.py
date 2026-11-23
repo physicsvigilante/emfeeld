@@ -7,8 +7,13 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 import numpy as np
 from scipy.constants import epsilon_0, G
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _strict_io import protect_report_output, read_strict_json, validate_packet_and_result_numbers, write_report_json
 
 
 def field_potential(scene, point):
@@ -58,12 +63,13 @@ def rk4(scene, particle, times, substeps):
 
 
 def check(output):
-    output=Path(output); summary=json.loads((output/'qualification.json').read_text())
+    output=Path(output); summary=read_strict_json(output/'qualification.json')
     report={'reference':'separate ideal-source formulas and fixed-step RK4; same author', 'runs':[], 'passed':True}
     for case,record in summary['cases'].items():
         for run in record['runs']:
-            path=output/run['path'];packet=json.loads((path/'native/packet.json').read_text())
-            native=json.loads((path/'native/result.json').read_text());scene=packet['scene']
+            path=output/run['path'];packet=read_strict_json(path/'native/packet.json')
+            native=read_strict_json(path/'native/result.json');scene=packet['scene']
+            validate_packet_and_result_numbers(packet, native)
             measured={r['id']:r for r in native['results']}
             nstatic=0
             for request in packet['observations']:
@@ -102,6 +108,6 @@ def check(output):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('runs',type=Path);p.add_argument('--output',type=Path,required=True)
-    a=p.parse_args();result=check(a.runs)
-    with a.output.open('x',encoding='utf-8') as stream:json.dump(result,stream,indent=2);stream.write('\n')
+    a=p.parse_args();protect_report_output(a.output);result=check(a.runs)
+    write_report_json(a.output, result)
     print(json.dumps(result,indent=2))

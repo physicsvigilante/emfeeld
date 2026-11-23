@@ -98,6 +98,24 @@ def qualify(source,output):
             field['magnitude']=-2.5
             packet.write_bytes(encode(altered))
             (forged_run/'integrity.json').write_bytes(encode({'files':native_inventory(forged_run)}))
+            # Boundary 1: outer-only reseal is rejected by inspect_run's nested inventory check.
+            try:
+                derive(casepath/'request.json',using=forged_run,
+                       output=casepath/'review-challenge-nested-rejected-out')
+            except RevisionError as exc:
+                assert exc.code=='invalid_native_run'
+            else:
+                raise AssertionError('outer-only re-sealed native copy bypassed nested inventory check')
+            assert not (casepath/'review-challenge-nested-rejected-out').exists()
+            # Boundary 2: when both nested and outer inventories are resealed on a
+            # deliberately corrupted native report, derive still fails closed to operand_unavailable.
+            nested_path=forged_run/'native/integrity.json'
+            if nested_path.is_file():
+                old_nested=decode(nested_path.read_bytes())
+                nested_files={p.name:sha256(p.read_bytes()) for p in sorted((forged_run/'native').iterdir())
+                              if p.is_file() and p.name!='integrity.json'}
+                nested_path.write_bytes(encode({'files':nested_files,'scene_sha256':old_nested['scene_sha256']}))
+            (forged_run/'integrity.json').write_bytes(encode({'files':native_inventory(forged_run)}))
             rejected=derive(casepath/'request.json',using=forged_run,
                             output=casepath/'review-challenge-rejected-out')
             assert rejected['status']=='partial'

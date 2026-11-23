@@ -10,14 +10,18 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _strict_io import protect_report_output, read_strict_json, write_report_json
 from check_structural_runs import field_potential,rk4
 
 
 def read(path):
-    return json.loads(Path(path).read_bytes())
+    return read_strict_json(path)
 
 
 def reference(root, request, result):
@@ -127,7 +131,7 @@ if __name__=='__main__':
     parser.add_argument('output',type=Path)
     parser.add_argument('--report',type=Path,required=True)
     args=parser.parse_args()
+    protect_report_output(args.report)
     checked=verify(args.output)
-    with args.report.open('x',encoding='utf-8') as f:
-        json.dump(checked,f,indent=2);f.write('\n')
+    write_report_json(args.report, checked)
     print(json.dumps(checked,indent=2))

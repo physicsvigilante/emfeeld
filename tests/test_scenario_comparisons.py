@@ -213,7 +213,7 @@ def test_partial_and_rejected_source_runs_fail_preflight(tmp_path):
     (broken/'summary.json').write_bytes(encode(summary));_reseal(broken)
     spec=_spec(broken,right,[_spec(left,right)['pairs'][0]])
     doc=write(tmp_path/'partial-spec.json',spec)
-    with pytest.raises(RevisionError,match='complete'):
+    with pytest.raises(RevisionError,match='summary acceptance flags disagree|complete'):
         compare(doc,left=broken,right=right,output=tmp_path/'fail')
     assert not (tmp_path/'fail').exists()
 

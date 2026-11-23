@@ -7,9 +7,14 @@ from pathlib import Path
 import argparse
 import json
 import math
+import sys
 import numpy as np
 from scipy.constants import G, epsilon_0
 from scipy.optimize import brentq
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _strict_io import protect_report_output, read_strict_json, validate_packet_and_result_numbers, write_report_json
 
 
 def check(directory):
@@ -23,8 +28,9 @@ def check(directory):
     for kind in ('electric','gravity'):
         for revision in ('root','source-hypothesis','launch-hypothesis'):
             base=directory/kind/(revision+'-motion')/'native'
-            scene=json.loads((base/'packet.json').read_text())['scene']
-            native=json.loads((base/'result.json').read_text())
+            packet=read_strict_json(base/'packet.json');scene=packet['scene']
+            native=read_strict_json(base/'result.json')
+            validate_packet_and_result_numbers(packet, native)
             out={r['id']:r for r in native['results']}
             probe=scene['particles'][0]['position_m'];probe=np.array(probe)
             if kind=='electric':
@@ -42,7 +48,7 @@ def check(directory):
                 field=-mu*probe/radius**3;potential=-mu/radius
             close(f'{kind}/{revision}/field',out['field_probe']['value'],field,atol=1e-12,rtol=2e-12)
             close(f'{kind}/{revision}/potential',out['potential_probe']['value'],potential,atol=1e-9,rtol=2e-12)
-            static=json.loads((directory/kind/(revision+'-static')/'native/result.json').read_text())
+            static=read_strict_json(directory/kind/(revision+'-static')/'native/result.json')
             close(f'{kind}/{revision}/static-field',static['results'][0]['value'],field,atol=1e-12,rtol=2e-12)
             close(f'{kind}/{revision}/static-potential',static['results'][1]['value'],potential,atol=1e-9,rtol=2e-12)
             with np.load(base/'trajectories.npz',allow_pickle=False) as data:
@@ -88,7 +94,7 @@ def check(directory):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('directory');parser.add_argument('--output',required=True)
-    a=parser.parse_args();result=check(a.directory)
-    with Path(a.output).open('x',encoding='utf-8') as f:json.dump(result,f,indent=2)
+    a=parser.parse_args();protect_report_output(a.output);result=check(a.directory)
+    write_report_json(a.output, result)
     print(json.dumps({'passed':result['passed'],'checks':result['count']}))
     raise SystemExit(0 if result['passed'] else 1)

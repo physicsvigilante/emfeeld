@@ -363,11 +363,18 @@ def _validate_computation(revision, target, prop, record, *, current):
         raise RevisionError('evidence_mismatch', 'computation output is not this physical value')
     if not isinstance(receipt['inputs'], list) or not receipt['inputs']:
         raise ValueError('computed input must identify its dependencies')
+    stale_set = {(x['target_id'], x['property']) for x in revision.get('stale_dependencies', [])}
     for dep in receipt['inputs']:
         exact_keys(dep, ('target_id', 'property', 'value'))
         value = property_value(revision, dep['target_id'], dep['property'])
-        if current and value != dep['value']:
-            raise RevisionError('stale_computation', 'computation input no longer matches its recorded value')
+        if current:
+            if (dep['target_id'], dep['property']) == (target, prop):
+                raise RevisionError('stale_computation', 'computation input cannot depend on its own output property')
+            if (dep['target_id'], dep['property']) in stale_set:
+                raise RevisionError('stale_computation',
+                    f'computation input {dep["target_id"]}.{dep["property"]} is stale and must be resolved first')
+            if value != dep['value']:
+                raise RevisionError('stale_computation', 'computation input no longer matches its recorded value')
 
 
 def _origin(data, *, computation=None):

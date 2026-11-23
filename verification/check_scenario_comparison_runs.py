@@ -10,13 +10,17 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _strict_io import protect_report_output, read_strict_json, write_report_json
 from check_structural_runs import field_potential, rk4
 
 
 def read(path):
-    return json.loads(Path(path).read_bytes())
+    return read_strict_json(path)
 
 
 def sha(raw):
@@ -137,7 +141,7 @@ if __name__=='__main__':
     p.add_argument('output',type=Path)
     p.add_argument('--report',type=Path,required=True)
     args=p.parse_args()
+    protect_report_output(args.report)
     report=verify(args.output)
-    with args.report.open('x',encoding='utf-8') as output:
-        json.dump(report,output,indent=2);output.write('\n')
+    write_report_json(args.report, report)
     print(json.dumps(report,indent=2))

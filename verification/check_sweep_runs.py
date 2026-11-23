@@ -7,9 +7,14 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 from scipy.constants import G, epsilon_0
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _strict_io import protect_report_output, read_strict_json, validate_packet_and_result_numbers, write_report_json
 
 K = 1.0 / (4.0 * np.pi * epsilon_0)
 
@@ -84,12 +89,14 @@ def close(actual,expected, *, atol,rtol=2e-6):
 
 def verify(directory,case):
     directory=Path(directory)
-    summary=json.loads((directory/'summary.json').read_text())
+    summary=read_strict_json(directory/'summary.json')
     assert summary['status']=='complete' and len(summary['members'])==2
     locations=[directory/'baseline']+[directory/m['run_path'] for m in summary['members']]
-    reports=[json.loads((p/'native/result.json').read_text()) for p in locations]
+    reports=[read_strict_json(p/'native/result.json') for p in locations]
     checks=[]; dynamic=case in ('E1','G1')
     for member, (location,report) in enumerate(zip(locations,reports)):
+        packet=read_strict_json(location/'native/packet.json')
+        validate_packet_and_result_numbers(packet, report)
         scene=report['input']['scene']
         assert scene['kind']==('gravity' if case=='G1' else 'electric')
         for observation in report['results']:
@@ -131,8 +138,8 @@ if __name__=='__main__':
     p.add_argument('--case',required=True,choices=('E1','G1','T1'))
     p.add_argument('--output',type=Path,required=True)
     a=p.parse_args()
+    protect_report_output(a.output)
     result=verify(a.sweep_dir,a.case)
     a.output.parent.mkdir(parents=True,exist_ok=True)
-    if a.output.exists():raise FileExistsError('refuse overwrite of existing reference evidence')
-    a.output.write_text(json.dumps(result,indent=2)+'\n')
+    write_report_json(a.output, result)
     print(json.dumps(result))
