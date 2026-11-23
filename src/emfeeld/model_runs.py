@@ -588,6 +588,8 @@ def inspect_run(output, *, expected_reference=None):
             raise RevisionError('wrong_revision', 'native result kind disagrees with generated packet')
         native = output / 'native'
         nested = native / 'integrity.json'
+        captured = analysis['mode'] == 'trajectory' or not packet['scene']['particles']
+        required_captured = {'packet.json', 'result.json', 'checks.json', 'trajectories.npz'}
         if nested.is_file():
             saved_nested = decode(nested.read_bytes())
             actual_nested = {p.name: sha256(p.read_bytes()) for p in native.iterdir()
@@ -596,7 +598,9 @@ def inspect_run(output, *, expected_reference=None):
                     or not _exact_json_equal(saved_nested.get('files'), actual_nested)
                     or saved_nested.get('scene_sha256') != report.get('scene_sha256')):
                 raise RevisionError('invalid_native_run', 'nested native inventory or scene SHA mismatch')
-        elif analysis['mode'] == 'trajectory' or not packet['scene']['particles']:
+            if captured and set(actual_nested) != required_captured:
+                raise RevisionError('invalid_native_run', 'captured native archive inventory is incomplete')
+        elif captured:
             raise RevisionError('invalid_native_run', 'captured run lacks required native inventory')
         results = report.get('results')
         expected_obs = packet['observations']
@@ -655,6 +659,24 @@ def inspect_run(output, *, expected_reference=None):
             if type(checks_rec.get('render_ready')) is not bool or (checks_rec['render_ready'] and not expected_num_ok):
                 raise RevisionError('invalid_native_run', 'native checks render_ready flag is invalid')
             expected_render_ready = checks_rec['render_ready']
+            if expected_render_ready:
+                scene_obj, _ = packet_from_dict(packet)
+                expected_npz_keys = {f'p{i}_{k}' for i in range(len(scene_obj.particles)) for k in study.ARRAYS}
+                try:
+                    with np.load(native / 'trajectories.npz', allow_pickle=False) as archive:
+                        if set(archive.files) != expected_npz_keys:
+                            raise RevisionError('invalid_native_run', 'recorded trajectory archive inventory disagrees with scene')
+                        if any(not np.issubdtype(archive[k].dtype, np.floating) for k in expected_npz_keys):
+                            raise RevisionError('invalid_native_run', 'recorded trajectory archive contains non-floating arrays')
+                        recorded_trajs = tuple(
+                            study.Trajectory(**{k: archive[f'p{i}_{k}'].copy() for k in study.ARRAYS}, evaluations=0)
+                            for i in range(len(scene_obj.particles))
+                        )
+                    study.validate_recorded(scene_obj, recorded_trajs)
+                except RevisionError:
+                    raise
+                except (OSError, KeyError, ValueError, TypeError) as exc:
+                    raise RevisionError('invalid_native_run', f'recorded trajectory archive invalid: {exc}') from exc
         else:
             expected_num_ok = True
             expected_render_ready = False

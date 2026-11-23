@@ -850,3 +850,56 @@ def test_r4_p2_3_legacy_run_boolean_zero_packet_and_result_rejected(tmp_path):
     (run_b / "integrity.json").write_bytes(encode({"files": model_runs._inventory(run_b)}))
     with pytest.raises(RevisionError, match="location disagrees"):
         model_runs.inspect_run(run_b)
+
+
+def test_r5_p2_1_deleted_or_corrupted_trajectories_npz_rejected_even_if_resealed(tmp_path):
+    import numpy as np
+
+    scene = {
+        "schema_version": 1,
+        "title": "Traj NPZ completeness",
+        "kind": "electric",
+        "sources": [{"type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]}],
+        "particles": [{
+            "mass_kg": 1.0,
+            "charge_C": 1.0,
+            "position_m": [0.0, 0.0, 0.0],
+            "velocity_m_s": [0.0, 0.0, 0.0],
+        }],
+        "duration_s": 1.0,
+        "bounds_m": [-5, 5, -5, 5, -5, 5],
+    }
+    store, ref = _import_model(tmp_path, scene, ["e0"], ["p0"])
+    obs = [{"id": "E", "type": "field", "position_m": [0.0, 0.0, 0.0]}]
+    analysis = {
+        "analysis_version": 1,
+        "id": "traj",
+        "mode": "trajectory",
+        "duration_s": 1.0,
+        "samples": 11,
+        "checks": {
+            "position_atol_m": 1e-6,
+            "velocity_atol_m_s": 1e-6,
+            "rtol": 1e-6,
+            "max_normalized_energy_drift": 1e-4,
+        },
+    }
+    summary, run_dir = _run(tmp_path, store, ref, obs, analysis, "traj-npz-base")
+    assert summary["status"] == "complete"
+    assert summary["render_ready"] is True
+
+    # Witness A: delete native/trajectories.npz and reseal BOTH nested and outer integrity.
+    run_del = tmp_path / "traj-npz-deleted"
+    shutil.copytree(run_dir, run_del)
+    (run_del / "native/trajectories.npz").unlink()
+    _reseal_nested_and_outer(run_del)
+    with pytest.raises(RevisionError, match="archive inventory is incomplete"):
+        model_runs.inspect_run(run_del)
+
+    # Witness B: replace trajectories.npz with an empty archive and reseal BOTH nested and outer integrity.
+    run_empty = tmp_path / "traj-npz-empty"
+    shutil.copytree(run_dir, run_empty)
+    np.savez_compressed(run_empty / "native/trajectories.npz")
+    _reseal_nested_and_outer(run_empty)
+    with pytest.raises(RevisionError, match="archive inventory disagrees"):
+        model_runs.inspect_run(run_empty)
