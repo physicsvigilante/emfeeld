@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+import zipfile
 
 import numpy as np
 from .output_safety import protect_saved_evidence
@@ -464,6 +465,56 @@ def execute(store_path, reference_path, investigation_path, analysis_path, prese
     return summary
 
 
+def _verify_captured_trajectory_sample(traj, req, row):
+    """Bind a successful trajectory_sample JSON row to its saved NPZ arrays without re-solving."""
+    t = traj.time_s
+    if 'sample_index' in req:
+        selected = req['sample_index']
+        offset = None
+    else:
+        requested = float(req['time_s'])
+        right = int(np.searchsorted(t, requested))
+        if right < len(t) and float(t[right]) == requested:
+            selected = right
+        elif req.get('time_selection') == 'exact':
+            raise RevisionError('invalid_native_run', 'complete trajectory_sample has no exact saved time in archive')
+        else:
+            candidates = [i for i in (right - 1, right) if 0 <= i < len(t)]
+            if not candidates:
+                raise RevisionError('invalid_native_run', 'nearest selector has no saved time in archive')
+            selected = min(candidates, key=lambda i: (abs(float(t[i]) - requested), i))
+            tolerance = float(req['max_time_error_s'])
+            if abs(float(t[selected]) - requested) > tolerance:
+                raise RevisionError('invalid_native_run', 'saved trajectory_sample violates nearest time tolerance')
+        offset = float(t[selected]) - requested
+    if (type(selected) is not int or selected < 0 or selected >= len(t)
+            or type(row.get('sample_index')) is not int or row['sample_index'] != selected
+            or not _exact_json_equal(row.get('time_s'), float(t[selected]))):
+        raise RevisionError('invalid_native_run', 'recorded trajectory_sample disagrees with saved NPZ archive')
+    saved_offset = row.get('time_offset_s')
+    if (saved_offset is not None if offset is None else not _exact_json_equal(saved_offset, offset)):
+        raise RevisionError('invalid_native_run', 'recorded trajectory_sample time offset disagrees with saved NPZ archive')
+    quantity = req['quantity']
+    if quantity == 'time':
+        expected = float(t[selected])
+    elif quantity == 'position':
+        expected = [float(x) for x in traj.position_m[selected]]
+    elif quantity == 'velocity':
+        expected = [float(x) for x in traj.velocity_m_s[selected]]
+    elif quantity == 'speed':
+        expected = float(np.hypot.reduce(traj.velocity_m_s[selected]))
+    elif quantity == 'kinetic_energy':
+        expected = float(traj.kinetic_J[selected])
+    elif quantity == 'potential_energy':
+        expected = float(traj.potential_J[selected])
+    elif quantity == 'total_energy':
+        expected = float(traj.kinetic_J[selected] + traj.potential_J[selected])
+    else:
+        raise RevisionError('invalid_native_run', 'unknown saved trajectory_sample quantity')
+    if not _exact_json_equal(row.get('value'), expected):
+        raise RevisionError('invalid_native_run', 'recorded trajectory_sample value disagrees with saved NPZ archive')
+
+
 def _exact_json_equal(a, b):
     """Type-aware JSON equality that never conflates bool with int/float."""
     if isinstance(a, bool) or isinstance(b, bool):
@@ -663,7 +714,7 @@ def inspect_run(output, *, expected_reference=None):
                 scene_obj, _ = packet_from_dict(packet)
                 expected_npz_keys = {f'p{i}_{k}' for i in range(len(scene_obj.particles)) for k in study.ARRAYS}
                 try:
-                    with np.load(native / 'trajectories.npz', allow_pickle=False) as archive:
+                    with open(native / 'trajectories.npz', 'rb') as fp, np.load(fp, allow_pickle=False) as archive:
                         if set(archive.files) != expected_npz_keys:
                             raise RevisionError('invalid_native_run', 'recorded trajectory archive inventory disagrees with scene')
                         if any(not np.issubdtype(archive[k].dtype, np.floating) for k in expected_npz_keys):
@@ -673,9 +724,15 @@ def inspect_run(output, *, expected_reference=None):
                             for i in range(len(scene_obj.particles))
                         )
                     study.validate_recorded(scene_obj, recorded_trajs)
+                    for req, row in zip(expected_obs, results):
+                        if req['type'] == 'trajectory_sample' and row.get('status') == 'ok':
+                            pidx = req['particle_index']
+                            if type(pidx) is not int or pidx < 0 or pidx >= len(recorded_trajs):
+                                raise RevisionError('invalid_native_run', 'recorded trajectory_sample particle_index out of range')
+                            _verify_captured_trajectory_sample(recorded_trajs[pidx], req, row)
                 except RevisionError:
                     raise
-                except (OSError, KeyError, ValueError, TypeError) as exc:
+                except (OSError, KeyError, ValueError, TypeError, zipfile.BadZipFile) as exc:
                     raise RevisionError('invalid_native_run', f'recorded trajectory archive invalid: {exc}') from exc
         else:
             expected_num_ok = True

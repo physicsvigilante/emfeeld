@@ -903,3 +903,70 @@ def test_r5_p2_1_deleted_or_corrupted_trajectories_npz_rejected_even_if_resealed
     _reseal_nested_and_outer(run_empty)
     with pytest.raises(RevisionError, match="archive inventory disagrees"):
         model_runs.inspect_run(run_empty)
+
+
+def test_r6_p2_npz_to_observation_mismatch_and_bad_zip_rejected(tmp_path):
+    import numpy as np
+
+    scene = {
+        "schema_version": 1,
+        "title": "Traj NPZ-observation binding",
+        "kind": "electric",
+        "sources": [{"type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]}],
+        "particles": [{
+            "mass_kg": 1.0,
+            "charge_C": 1.0,
+            "position_m": [0.0, 0.0, 0.0],
+            "velocity_m_s": [0.0, 0.0, 0.0],
+        }],
+        "duration_s": 1.0,
+        "bounds_m": [-5, 5, -5, 5, -5, 5],
+    }
+    store, ref = _import_model(tmp_path, scene, ["e0"], ["p0"])
+    obs = [{
+        "id": "final_pos",
+        "type": "trajectory_sample",
+        "particle_id": "p0",
+        "quantity": "position",
+        "sample_index": 10,
+    }]
+    analysis = {
+        "analysis_version": 1,
+        "id": "traj-obs",
+        "mode": "trajectory",
+        "duration_s": 1.0,
+        "samples": 11,
+        "checks": {
+            "position_atol_m": 1e-6,
+            "velocity_atol_m_s": 1e-6,
+            "rtol": 1e-6,
+            "max_normalized_energy_drift": 1e-4,
+        },
+    }
+    summary, run_dir = _run(tmp_path, store, ref, obs, analysis, "traj-obs-base")
+    assert summary["status"] == "complete"
+    assert summary["render_ready"] is True
+    model_runs.inspect_run(run_dir)
+
+    # Witness A (P2): mutate noninitial NPZ position while keeping time/initial state/shapes/JSON unchanged,
+    # then reseal BOTH nested and outer inventories.
+    run_mut = tmp_path / "traj-npz-mutated"
+    shutil.copytree(run_dir, run_mut)
+    npz_path = run_mut / "native/trajectories.npz"
+    with np.load(npz_path, allow_pickle=False) as data:
+        arrays = {k: data[k].copy() for k in data.files}
+    arrays["p0_position_m"][-1, 0] += 1.0
+    np.savez_compressed(npz_path, **arrays)
+    _reseal_nested_and_outer(run_mut)
+    with pytest.raises(RevisionError, match="trajectory_sample value disagrees") as exc_info:
+        model_runs.inspect_run(run_mut)
+    assert exc_info.value.code == "invalid_native_run"
+
+    # Witness B (P3): truncated/corrupted ZIP bytes in trajectories.npz raise typed RevisionError.
+    run_badzip = tmp_path / "traj-npz-badzip"
+    shutil.copytree(run_dir, run_badzip)
+    (run_badzip / "native/trajectories.npz").write_bytes(b"PK\x03\x04truncated")
+    _reseal_nested_and_outer(run_badzip)
+    with pytest.raises(RevisionError, match="recorded trajectory archive invalid") as exc_zip:
+        model_runs.inspect_run(run_badzip)
+    assert exc_zip.value.code == "invalid_native_run"
