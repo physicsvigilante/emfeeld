@@ -107,6 +107,59 @@ def _radial_field(kind, strength, displacement, distance):
     return np.ldexp(fraction, exponent)
 
 
+def _line_field(kind, strength, perpendicular, rho):
+    """Stable 2*k*lambda*d/rho^2 or -2*G*lambda*d/rho^2 using frexp/ldexp scaling."""
+    coeff_m, coeff_e = math.frexp(2.0 * (K if kind == "electric" else -G))
+    strength_m, strength_e = math.frexp(strength)
+    disp_m, disp_e = np.frexp(perpendicular)
+    rho_m, rho_e = np.frexp(rho)
+    fraction = coeff_m * strength_m * disp_m / (rho_m[..., None] * rho_m[..., None])
+    exponent = coeff_e + strength_e + disp_e - 2 * rho_e[..., None]
+    with np.errstate(over="raise", invalid="raise"):
+        result = np.ldexp(fraction, exponent)
+    nonzero_in = (perpendicular != 0.0) & (strength != 0.0)
+    if np.any(nonzero_in & (result == 0.0)):
+        raise FloatingPointError("nonzero line-source field component underflowed to zero")
+    return result
+
+
+def _line_potential(kind, strength, rho, reference_radius):
+    """Stable -2*k*lambda*ln(rho/r0) or 2*G*lambda*ln(rho/r0) without quotient overflow/underflow."""
+    rho_m, rho_e = np.frexp(rho)
+    ref_m, ref_e = math.frexp(reference_radius)
+    ratio_m = rho_m / ref_m
+    de = rho_e - ref_e
+    near_zero = de == 0
+    near_up = (de == 1) & (ratio_m < 0.75)
+    near_down = (de == -1) & (ratio_m > 1.5)
+    log_ratio = np.log(ratio_m) + de * math.log(2.0)
+    if np.ndim(log_ratio) == 0:
+        if near_zero:
+            log_ratio = np.asarray(math.log1p(float(ratio_m) - 1.0), dtype=float)
+        elif near_up:
+            log_ratio = np.asarray(math.log1p(2.0 * float(ratio_m) - 1.0), dtype=float)
+        elif near_down:
+            log_ratio = np.asarray(math.log1p(0.5 * float(ratio_m) - 1.0), dtype=float)
+    else:
+        if np.any(near_zero):
+            log_ratio = np.where(near_zero, np.log1p(ratio_m - 1.0), log_ratio)
+        if np.any(near_up):
+            log_ratio = np.where(near_up, np.log1p(2.0 * ratio_m - 1.0), log_ratio)
+        if np.any(near_down):
+            log_ratio = np.where(near_down, np.log1p(0.5 * ratio_m - 1.0), log_ratio)
+    coeff_m, coeff_e = math.frexp(-2.0 * (K if kind == "electric" else -G))
+    strength_m, strength_e = math.frexp(strength)
+    log_m, log_e = np.frexp(log_ratio)
+    fraction = coeff_m * strength_m * log_m
+    exponent = coeff_e + strength_e + log_e
+    with np.errstate(over="raise", invalid="raise"):
+        result = np.ldexp(fraction, exponent)
+    nonzero_in = (log_ratio != 0.0) & (strength != 0.0)
+    if np.any(nonzero_in & (result == 0.0)):
+        raise FloatingPointError("nonzero line-source potential underflowed to zero")
+    return result
+
+
 @dataclass(frozen=True)
 class Source:
     """strength: C/kg, C/m or kg/m for lines, C/m^2 or kg/m^2 for planes."""
@@ -264,8 +317,8 @@ class InfiniteLine(Source):
         cross_error = (_gamma(16) * _cross_magnitudes(np.abs(d), np.abs(a))
                        + _cross_magnitudes(error, np.abs(a)))
         a2 = np.dot(a, a)
-        rho = np.linalg.norm(cross, axis=-1) / np.sqrt(a2)
-        uncertainty = (np.linalg.norm(cross_error, axis=-1) / np.sqrt(a2)
+        rho = np.hypot.reduce(cross, axis=-1) / np.sqrt(a2)
+        uncertainty = (np.hypot.reduce(cross_error, axis=-1) / np.sqrt(a2)
                        + _gamma(4) * rho)
         perpendicular = np.cross(a, cross) / a2
         return perpendicular, rho, uncertainty
@@ -278,14 +331,14 @@ class InfiniteLine(Source):
             return np.zeros(positions(points).shape[:-1])
         _, rho, uncertainty = self._geometry(points)
         _reject_unresolved(rho, uncertainty, "line-source potential is singular on its axis")
-        return -2 * self.coefficient * np.log(rho / self.reference_radius)
+        return _line_potential(self.kind, self.strength, rho, self.reference_radius)
 
     def field(self, points):
         if not self.strength:
             return np.zeros_like(positions(points))
         d, rho, uncertainty = self._geometry(points)
         _reject_unresolved(rho, uncertainty, "line-source field is singular on its axis")
-        return 2 * self.coefficient * d / rho[..., None] ** 2
+        return _line_field(self.kind, self.strength, d, rho)
 
 
 @dataclass(frozen=True)
