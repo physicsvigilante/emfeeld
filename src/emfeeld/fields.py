@@ -162,7 +162,7 @@ def _line_field(kind, strength, perpendicular, rho):
     rho_m, rho_e = np.frexp(rho)
     fraction = coeff_m * strength_m * disp_m / (rho_m[..., None] * rho_m[..., None])
     exponent = coeff_e + strength_e + disp_e - 2 * rho_e[..., None]
-    with np.errstate(over="raise", invalid="raise"):
+    with np.errstate(over="raise", invalid="raise", under="ignore"):
         result = np.ldexp(fraction, exponent)
     nonzero_vec = np.any(perpendicular != 0.0, axis=-1) & (strength != 0.0)
     zero_out = np.all(result == 0.0, axis=-1)
@@ -199,7 +199,7 @@ def _line_potential(kind, strength, rho, reference_radius):
     log_m, log_e = np.frexp(log_ratio)
     fraction = coeff_m * strength_m * log_m
     exponent = coeff_e + strength_e + log_e
-    with np.errstate(over="raise", invalid="raise"):
+    with np.errstate(over="raise", invalid="raise", under="ignore"):
         result = np.ldexp(fraction, exponent)
     nonzero_in = (log_ratio != 0.0) & (strength != 0.0)
     if np.any(nonzero_in & (result == 0.0)):

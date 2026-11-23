@@ -420,3 +420,69 @@ def test_r3_p2_1_micro_radius_off_axis_and_v3_strict_errstate_line_field():
     assert math.isclose(e_probe["total_E_N_C"][0], expected_bx, rel_tol=1e-13, abs_tol=0.0)
     assert math.isclose(e_probe["total_E_N_C"][1], expected_by, rel_tol=1e-13, abs_tol=0.0)
     assert e_probe["total_E_N_C"][2] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# PR #87 Round 4 regression (representable subnormal line field/potential under all="raise")
+# ---------------------------------------------------------------------------
+
+def test_r4_p2_1_subnormal_line_field_and_potential_under_strict_errstate_and_v3():
+    line = InfiniteLine("electric", 1e-320, reference_radius=1.0)
+    expected_e1 = 2.0 * K * 1e-320  # ~1.79749035e-310 (representable IEEE-754 subnormal)
+    expected_e2 = K * 1e-320        # ~8.98745175e-311 (representable IEEE-754 subnormal)
+    expected_v2 = -2.0 * K * 1e-320 * math.log(2.0)
+
+    # Direct single-point and vectorized calls under np.errstate(all="raise").
+    with np.errstate(all="raise"):
+        e_single = line.field([1.0, 0.0, 0.0])
+        e_vec = line.field([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+        v_single = line.potential([2.0, 0.0, 0.0])
+        v_vec = line.potential([[2.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
+
+    assert math.isclose(float(e_single[0]), expected_e1, rel_tol=1e-10, abs_tol=0.0)
+    assert float(e_single[1]) == 0.0 and float(e_single[2]) == 0.0
+    assert math.isclose(float(e_vec[0, 0]), expected_e1, rel_tol=1e-10, abs_tol=0.0)
+    assert math.isclose(float(e_vec[1, 0]), expected_e2, rel_tol=1e-10, abs_tol=0.0)
+    assert math.isclose(float(v_single), expected_v2, rel_tol=1e-10, abs_tol=0.0)
+    assert math.isclose(float(v_vec[0]), expected_v2, rel_tol=1e-10, abs_tol=0.0)
+    assert math.isclose(float(v_vec[1]), 2.0 * expected_v2, rel_tol=1e-10, abs_tol=0.0)
+
+    # True underflow-to-zero and overflow are still explicitly refused under all="raise".
+    with np.errstate(all="raise"):
+        with pytest.raises(FloatingPointError, match="underflowed to zero"):
+            line.field([1e20, 0.0, 0.0])
+        with pytest.raises(FloatingPointError):
+            InfiniteLine("electric", 1e305, reference_radius=1.0).field([1.0, 0.0, 0.0])
+
+    # Full V3 static_electromagnetic_field composition (which runs inside np.errstate(all="raise")).
+    v3_packet = {
+        "model_version": 3,
+        "kind": "static_electromagnetic_field",
+        "sources": [
+            {"id": "b0", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 0.0]},
+        ],
+        "electric_sources": [
+            {
+                "id": "line0",
+                "type": "line",
+                "charge_per_m_C_m": 1e-320,
+                "reference_radius_m": 1.0,
+                "center_m": [0.0, 0.0, 0.0],
+                "direction": [0.0, 0.0, 1.0],
+            },
+        ],
+        "probes": [{"id": "p", "position_m": [1.0, 0.0, 0.0]}],
+        "force_observations": [
+            {"id": "f0", "probe_id": "p", "charge_C": 1e100, "velocity_m_s": [0.0, 0.0, 0.0]},
+        ],
+    }
+    v3_rep = evaluate_magnetic(json.dumps(v3_packet).encode("utf-8"))
+    assert v3_rep["status"] == "ok"
+    e_probe = v3_rep["electric_probes"][0]
+    assert e_probe["status"] == "ok"
+    assert math.isclose(e_probe["total_E_N_C"][0], expected_e1, rel_tol=1e-10, abs_tol=0.0)
+    assert e_probe["total_E_N_C"][1] == 0.0 and e_probe["total_E_N_C"][2] == 0.0
+    f_obs = v3_rep["force_observations"][0]
+    assert f_obs["status"] == "ok"
+    assert math.isclose(f_obs["force_N"][0], 1e100 * expected_e1, rel_tol=1e-10, abs_tol=0.0)
+    assert f_obs["force_N"][1] == 0.0 and f_obs["force_N"][2] == 0.0
