@@ -974,6 +974,7 @@ def test_capabilities_sweep_surface_is_implementation_bound_and_matches_runtime(
         "electric",
         "gravity",
         "static_magnetic_field",
+        "static_electromagnetic_field",
         "lorentz_motion",
     ]
     assert nm["scenario_comparison_and_ensemble_kinds"] == ["electric", "gravity"]

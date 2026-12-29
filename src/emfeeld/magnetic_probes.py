@@ -465,6 +465,95 @@ def validate_source(record: dict, *, context: str = "source"):
     return factory(**{k: record[k] for k in params})
 
 
+def validate_packet(model: dict):
+    """Validate a model_version 1, 2, 3, or 4 magnetic/electromagnetic packet without evaluating fields."""
+    if not isinstance(model, dict):
+        raise ValueError("magnetic/electromagnetic model must be a JSON object")
+    version = model.get("model_version")
+    if type(version) is not int or version not in (1, 2, 3, 4):
+        raise ValueError("unsupported magnetic model_version")
+    if version == 4:
+        keys = ("model_version", "kind", "sources", "wire_force_observations")
+    else:
+        keys = ("model_version", "kind", "sources", "probes")
+        if version >= 2:
+            keys += ("force_observations",)
+        if version == 3:
+            keys += ("electric_sources",)
+    _keys(model, keys, "field model")
+    kind_name = "static_electromagnetic_field" if version == 3 else "static_magnetic_field"
+    if model["kind"] != kind_name:
+        raise ValueError(f"expected kind {kind_name}")
+    sources = []
+    for ident, record in _records(model, "sources"):
+        kind = record.get("type")
+        if not isinstance(kind, str) or kind not in SOURCE_TYPES:
+            raise ValueError(f"unsupported magnetic source type for {ident}")
+        factory, params = SOURCE_TYPES[kind]
+        _keys(record, ("id", "type", *params), ident)
+        sources.append((ident, factory(**{k: record[k] for k in params})))
+    if version == 4:
+        sources_by_id = dict(sources)
+        wire_requests = []
+        for ident, record in _records(model, "wire_force_observations"):
+            _keys(record, ("id", "wire_id", "axis_distance_m"), ident)
+            wire_id = record["wire_id"]
+            if not isinstance(wire_id, str) or wire_id not in sources_by_id:
+                raise ValueError(f"unknown wire_id in {ident}")
+            wire = sources_by_id[wire_id]
+            if not isinstance(wire, InfiniteStraightWire):
+                raise ValueError(f"wire_id in {ident} must reference an infinite_straight_wire source")
+            distance = _number(record["axis_distance_m"], "axis_distance_m")
+            if abs(distance) > 1e5:
+                raise ValueError("axis_distance_m outside bounded coordinate range")
+            position_exact = tuple(Fraction(o) + Fraction(distance) * Fraction(t)
+                                   for o, t in zip(wire.origin_m, wire.axis_direction))
+            if any(abs(x) > 100_000 for x in position_exact):
+                raise ValueError("wire observation position_m outside bounded coordinate range")
+            position = tuple(float(x) for x in position_exact)
+            if any(not math.isfinite(x) or abs(x) > 1e5 for x in position):
+                raise ValueError("wire observation position_m outside bounded coordinate range")
+            wire_requests.append((ident, wire_id, wire, distance, position, position_exact))
+        return {"version": version, "sources": sources, "wire_requests": wire_requests}
+    electric_sources = []
+    if version == 3:
+        magnetic_ids = {ident for ident, _ in sources}
+        for ident, record in _records(model, "electric_sources"):
+            if ident in magnetic_ids:
+                raise ValueError(f"duplicate source id across field domains: {ident}")
+            args = {key: value for key, value in record.items() if key != "id"}
+            with np.errstate(all="raise"):
+                try:
+                    source = source_from_dict("electric", args)
+                except (FloatingPointError, OverflowError) as exc:
+                    raise ValueError(f"unrepresentable electric source {ident}") from exc
+            electric_sources.append((ident, source))
+    probes = []
+    for ident, record in _records(model, "probes"):
+        _keys(record, ("id", "position_m"), ident)
+        probes.append((ident, _vec(record["position_m"], "position_m", 1e5)))
+    requests = []
+    if version >= 2:
+        probe_ids = {ident for ident, _ in probes}
+        for ident, record in _records(model, "force_observations"):
+            _keys(record, ("id", "probe_id", "charge_C", "velocity_m_s"), ident)
+            ref = record["probe_id"]
+            if not isinstance(ref, str) or ref not in probe_ids:
+                raise ValueError(f"unknown probe_id in {ident}")
+            charge = _number(record["charge_C"], "charge_C")
+            velocity = _vec(record["velocity_m_s"], "velocity_m_s", c)
+            if sum(Fraction(v)**2 for v in velocity) >= Fraction(c)**2:
+                raise ValueError("test charge speed must be below the speed of light")
+            requests.append((ident, ref, charge, velocity))
+    return {
+        "version": version,
+        "sources": sources,
+        "electric_sources": electric_sources,
+        "probes": probes,
+        "requests": requests,
+    }
+
+
 def validate_model(model: dict):
     """Validate a model_version 1 static_magnetic_field dict without evaluating probes."""
     if not isinstance(model, dict):

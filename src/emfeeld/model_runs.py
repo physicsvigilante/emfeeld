@@ -19,9 +19,10 @@ import numpy as np
 from .output_safety import protect_saved_evidence
 
 from . import study
-from .model_revisions import (ModelStore, RevisionError, REQUIREMENTS, decode, encode,
-    exact_keys, identifier, identity, lorentz_packet_data, magnetic_packet_data,
-    put, scene_data, sha256, text, validate_snapshot)
+from .model_revisions import (ModelStore, RevisionError, REQUIREMENTS, decode,
+    electromagnetic_packet_data, encode, exact_keys, identifier, identity,
+    lorentz_packet_data, magnetic_packet_data, put, scene_data, sha256, text,
+    validate_snapshot, wire_force_packet_data, _electric_source_records)
 from .observations import packet_from_dict, run_packet, _number
 
 LORENTZ_QUANTITIES = {
@@ -35,7 +36,7 @@ LORENTZ_QUANTITIES = {
 
 
 def _magnetic_observation_rows(report: dict) -> dict:
-    """Normalize static_magnetic_field probes into study._comparisons rows."""
+    """Normalize static_magnetic_field V1 probes into study._comparisons rows."""
     rows = []
     for p in report.get('probes', []):
         if p.get('status') == 'ok':
@@ -44,6 +45,358 @@ def _magnetic_observation_rows(report: dict) -> dict:
             rows.append({'id': p['probe_id'], 'status': p.get('status', 'error'),
                          'unit': 'T', 'reason': p.get('reason', '')})
     return {'results': rows}
+
+
+def _alloc_probe_id(used: set[str], prefix: str, index: int) -> str:
+    base = f'{prefix}_{index}'
+    cand = base
+    suffix = 1
+    while cand in used:
+        cand = f'{base}_{suffix}'
+        suffix += 1
+    used.add(cand)
+    return cand
+
+
+def _is_finite_vec3(value) -> bool:
+    return (isinstance(value, list) and len(value) == 3
+            and all(type(x) in (int, float) and math.isfinite(float(x)) for x in value))
+
+
+def _lower_static_em(revision: dict, requests: list[dict], presentation: dict,
+                     source_map: dict, particle_map: dict):
+    """Lower static_magnetic_field (V1/V2/V4) or static_electromagnetic_field (V3/mixed)."""
+    kind = revision['kind']
+    allowed_types = (
+        ('magnetic_field', 'magnetic_force', 'wire_force_per_length')
+        if kind == 'static_magnetic_field'
+        else ('magnetic_field', 'electric_field', 'magnetic_force',
+              'electromagnetic_force', 'wire_force_per_length')
+    )
+    seen_obs = set()
+    parsed = []
+    for request in requests:
+        if not isinstance(request, dict):
+            raise ValueError('observation must be an object')
+        if 'particle_index' in request:
+            raise RevisionError('positional_reference', 'new investigations must not use positional particle_index')
+        if 'particle_id' in request:
+            raise RevisionError('wrong_role', 'static world-coordinate observations do not bind a particle')
+        rtype = request.get('type')
+        if not isinstance(rtype, str) or rtype not in allowed_types:
+            raise RevisionError('unsupported_analysis', f'{kind} investigations do not support observation type: {rtype}')
+        if rtype in ('magnetic_field', 'electric_field'):
+            exact_keys(request, ('id', 'type', 'position_m'))
+        elif rtype in ('magnetic_force', 'electromagnetic_force'):
+            exact_keys(request, ('id', 'type', 'position_m', 'charge_C', 'velocity_m_s'))
+        else:
+            exact_keys(request, ('id', 'type', 'wire_id', 'axis_distance_m'))
+            wid = request['wire_id']
+            ent = revision['entities'].get(wid) if isinstance(wid, str) else None
+            if ent is None or ent.get('role') != 'source' or ent['properties'].get('type') != 'infinite_straight_wire':
+                raise RevisionError('wrong_role', 'wire_force_per_length requires an existing infinite_straight_wire source id')
+        oid = identifier(request['id'])
+        if oid in seen_obs:
+            raise ValueError(f'duplicate observation id: {oid}')
+        seen_obs.add(oid)
+        parsed.append((oid, rtype, request))
+
+    # Preserve exact V1 packet/mapping layout for pure static_magnetic_field magnetic_field probes.
+    if kind == 'static_magnetic_field' and all(rtype == 'magnetic_field' for _, rtype, _ in parsed):
+        probes = [{'id': oid, 'position_m': req['position_m']} for oid, _, req in parsed]
+        packet = magnetic_packet_data(revision, probes)
+        from .magnetic_probes import validate_model as validate_magnetic_model
+        validate_magnetic_model(packet)
+        return packet, {'sources': source_map, 'particles': particle_map,
+                        'world_coordinate_probes': True, 'physical_time_origin_s': 0.,
+                        'plan': 'rebuild_existing_source_assembly; fresh requested calculations',
+                        'analysis_mode': 'static', 'cached_cross_revision_results': False}
+
+    from .magnetic_probes import validate_packet as validate_magnetic_packet
+    mag_probes = []
+    mag_probe_ids = {oid for oid, rtype, _ in parsed if rtype == 'magnetic_field'}
+    mag_forces = []
+    em_probes = []
+    em_probe_ids = set()
+    em_forces = []
+    wire_reqs = []
+    elec_reqs = []
+    obs_bindings = []
+
+    for idx, (oid, rtype, req) in enumerate(parsed):
+        if rtype == 'magnetic_field':
+            mag_probes.append({'id': oid, 'position_m': req['position_m']})
+            obs_bindings.append({'id': oid, 'type': rtype, 'slot': 'magnetic'})
+        elif rtype == 'magnetic_force':
+            pid = _alloc_probe_id(mag_probe_ids, 'mf_probe', idx)
+            mag_probes.append({'id': pid, 'position_m': req['position_m']})
+            mag_forces.append({'id': oid, 'probe_id': pid,
+                               'charge_C': req['charge_C'], 'velocity_m_s': req['velocity_m_s']})
+            obs_bindings.append({'id': oid, 'type': rtype, 'slot': 'magnetic', 'probe_id': pid})
+        elif rtype == 'electromagnetic_force':
+            pid = _alloc_probe_id(em_probe_ids, 'em_probe', idx)
+            em_probes.append({'id': pid, 'position_m': req['position_m']})
+            em_forces.append({'id': oid, 'probe_id': pid,
+                              'charge_C': req['charge_C'], 'velocity_m_s': req['velocity_m_s']})
+            obs_bindings.append({'id': oid, 'type': rtype, 'slot': 'em', 'probe_id': pid})
+        elif rtype == 'wire_force_per_length':
+            wire_reqs.append({'id': oid, 'wire_id': req['wire_id'], 'axis_distance_m': req['axis_distance_m']})
+            obs_bindings.append({'id': oid, 'type': rtype, 'slot': 'wire'})
+        else:
+            elec_reqs.append({'id': oid, 'type': 'field', 'position_m': req['position_m']})
+            obs_bindings.append({'id': oid, 'type': rtype, 'slot': 'electric'})
+
+    slot_packets = []
+    if em_forces:
+        pkt = electromagnetic_packet_data(revision, em_probes, em_forces)
+        validate_magnetic_packet(pkt)
+        slot_packets.append(('em', 'magnetic_probes', pkt))
+    if mag_probes:
+        pkt = magnetic_packet_data(revision, mag_probes, force_observations=mag_forces or None)
+        validate_magnetic_packet(pkt)
+        slot_packets.append(('magnetic', 'magnetic_probes', pkt))
+    if wire_reqs:
+        pkt = wire_force_packet_data(revision, wire_reqs)
+        validate_magnetic_packet(pkt)
+        slot_packets.append(('wire', 'magnetic_probes', pkt))
+    if elec_reqs:
+        elec_sources = [{k: v for k, v in rec.items() if k != 'id'} for rec in _electric_source_records(revision)]
+        pkt = {
+            'observation_schema_version': 1,
+            'scene': {
+                'schema_version': 1,
+                'title': revision['title'],
+                'kind': 'electric',
+                'sources': elec_sources,
+                'particles': [],
+                'duration_s': 1.0,
+                'samples': 2,
+                'bounds_m': list(presentation['bounds_m']),
+            },
+            'observations': elec_reqs,
+        }
+        packet_from_dict(pkt)
+        slot_packets.append(('electric', 'observations', pkt))
+
+    native_meta = []
+    if len(slot_packets) == 1:
+        slot, evaluator, single_pkt = slot_packets[0]
+        native_meta.append({'slot': slot, 'packet_file': 'packet.json',
+                            'result_file': 'result.json', 'evaluator': evaluator})
+        packet_out = single_pkt
+    else:
+        bundle = {}
+        for slot, evaluator, pkt in slot_packets:
+            pfile = f'{slot}_packet.json'
+            rfile = f'{slot}_result.json'
+            native_meta.append({'slot': slot, 'packet_file': pfile,
+                                'result_file': rfile, 'evaluator': evaluator})
+            bundle[pfile] = pkt
+        packet_out = {'bundle_version': 1, 'packets': bundle}
+
+    if kind == 'static_electromagnetic_field':
+        mag_ids = [s['id'] for s in magnetic_packet_data(revision, [{'id': 'p0', 'position_m': [0.0, 0.0, 0.0]}])['sources']]
+        elec_ids = [s['id'] for s in _electric_source_records(revision)]
+        mapping_sources = {
+            'magnetic_sources': {sid: i for i, sid in enumerate(mag_ids)},
+            'electric_sources': {sid: i for i, sid in enumerate(elec_ids)},
+        }
+        mapping = {
+            'sources': mapping_sources,
+            'revision_source_order': source_map,
+            'particles': particle_map,
+            'native_packets': native_meta,
+            'observation_bindings': obs_bindings,
+            'world_coordinate_probes': True, 'physical_time_origin_s': 0.,
+            'plan': 'rebuild_existing_source_assembly; fresh requested calculations',
+            'analysis_mode': 'static', 'cached_cross_revision_results': False,
+        }
+    else:
+        mapping = {
+            'sources': source_map,
+            'particles': particle_map,
+            'native_packets': native_meta,
+            'observation_bindings': obs_bindings,
+            'world_coordinate_probes': True, 'physical_time_origin_s': 0.,
+            'plan': 'rebuild_existing_source_assembly; fresh requested calculations',
+            'analysis_mode': 'static', 'cached_cross_revision_results': False,
+        }
+    return packet_out, mapping
+
+
+def _extract_static_em_observations(mapping: dict, reports_by_slot: dict[str, dict]) -> list[dict]:
+    """Build normalized observation rows in exact authored order from verified sub-reports."""
+    mag_rep = reports_by_slot.get('magnetic')
+    mag_probes = {p['probe_id']: p for p in mag_rep.get('probes', [])} if mag_rep else {}
+    mag_forces = {f['id']: f for f in mag_rep.get('force_observations', [])} if mag_rep else {}
+    em_rep = reports_by_slot.get('em')
+    em_forces = {f['id']: f for f in em_rep.get('force_observations', [])} if em_rep else {}
+    wire_rep = reports_by_slot.get('wire')
+    wire_rows = {w['id']: w for w in wire_rep.get('wire_force_observations', [])} if wire_rep else {}
+    elec_rep = reports_by_slot.get('electric')
+    elec_rows = {e['id']: e for e in elec_rep.get('results', [])} if elec_rep else {}
+
+    rows = []
+    for bind in mapping['observation_bindings']:
+        oid, rtype = bind['id'], bind['type']
+        if rtype == 'magnetic_field':
+            src = mag_probes[oid]
+            row = {'id': oid, 'type': rtype, 'unit': 'T', 'status': src['status']}
+            if src['status'] == 'ok':
+                row['value'] = src['total_B_T']
+            else:
+                row['reason'] = src.get('reason', '')
+        elif rtype == 'magnetic_force':
+            src = mag_forces[oid]
+            row = {'id': oid, 'type': rtype, 'unit': 'N', 'status': src['status']}
+            if src['status'] == 'ok':
+                row['value'] = src['force_N']
+            else:
+                row['reason'] = src.get('reason', '')
+        elif rtype == 'wire_force_per_length':
+            src = wire_rows[oid]
+            row = {'id': oid, 'type': rtype, 'unit': 'N/m', 'status': src['status']}
+            if src['status'] == 'ok':
+                row['value'] = src['force_per_length_N_per_m']
+            else:
+                row['reason'] = src.get('reason', '')
+        elif rtype == 'electromagnetic_force':
+            src = em_forces[oid]
+            row = {
+                'id': oid, 'type': rtype, 'unit': 'N', 'status': src['status'],
+                'electric_status': src['electric']['status'],
+                'magnetic_status': src['magnetic']['status'],
+                'electric_force_N': src['electric']['force_N'],
+                'magnetic_force_N': src['magnetic']['force_N'],
+            }
+            if src['status'] == 'ok':
+                row['value'] = src['force_N']
+            else:
+                row['reason'] = src.get('reason', '')
+        else:
+            src = elec_rows[oid]
+            row = {'id': oid, 'type': rtype, 'unit': 'N/C', 'status': src['status']}
+            if src['status'] == 'ok':
+                row['value'] = src['value']
+            else:
+                err = src.get('error')
+                row['reason'] = err.get('message', '') if isinstance(err, dict) else ''
+        rows.append(row)
+    return rows
+
+
+def _verify_magnetic_probes_report(pkt: dict, pkt_raw: bytes, report: dict) -> None:
+    """Semantically bind a V1/V2/V3/V4 magnetic_probes report to its generated packet."""
+    valid_statuses = ('ok', 'domain_error', 'numerical_error')
+    if (not isinstance(report, dict)
+            or report.get('input_sha256') != sha256(pkt_raw)
+            or report.get('report_version') != pkt['model_version']
+            or report.get('kind') != pkt['kind']):
+        raise RevisionError('wrong_revision', 'native magnetic/electromagnetic report disagrees with generated packet')
+    version = pkt['model_version']
+    all_rows = []
+    probe_by_id = {}
+    eprobe_by_id = {}
+    if version in (1, 2, 3):
+        probes = report.get('probes')
+        expected_probes = pkt['probes']
+        if (not isinstance(probes, list) or len(probes) != len(expected_probes)
+                or any(not isinstance(p, dict) or p.get('probe_id') != q['id']
+                       or p.get('status') not in valid_statuses
+                       or not _exact_json_equal(p.get('position_m'), [float(x) for x in q['position_m']])
+                       or (p.get('status') == 'ok' and not _is_finite_vec3(p.get('total_B_T')))
+                       or (p.get('status') != 'ok' and p.get('total_B_T') is not None)
+                       for p, q in zip(probes, expected_probes))):
+            raise RevisionError('wrong_revision', 'native magnetic probes disagree with generated packet')
+        probe_by_id = {p['probe_id']: p for p in probes}
+        all_rows.extend(probes)
+    if version == 3:
+        eprobes = report.get('electric_probes')
+        expected_probes = pkt['probes']
+        if (not isinstance(eprobes, list) or len(eprobes) != len(expected_probes)
+                or any(not isinstance(p, dict) or p.get('probe_id') != q['id']
+                       or p.get('status') not in valid_statuses
+                       or not _exact_json_equal(p.get('position_m'), [float(x) for x in q['position_m']])
+                       or (p.get('status') == 'ok' and not _is_finite_vec3(p.get('total_E_N_C')))
+                       or (p.get('status') != 'ok' and p.get('total_E_N_C') is not None)
+                       for p, q in zip(eprobes, expected_probes))):
+            raise RevisionError('wrong_revision', 'native electric probes disagree with generated packet')
+        eprobe_by_id = {p['probe_id']: p for p in eprobes}
+        all_rows.extend(eprobes)
+    if version in (2, 3):
+        forces = report.get('force_observations')
+        expected_forces = pkt['force_observations']
+        if not isinstance(forces, list) or len(forces) != len(expected_forces):
+            raise RevisionError('wrong_revision', 'native force observations disagree with generated packet')
+        for frow, req in zip(forces, expected_forces):
+            if (not isinstance(frow, dict) or frow.get('id') != req['id']
+                    or frow.get('probe_id') != req['probe_id']
+                    or frow.get('status') not in valid_statuses
+                    or not _exact_json_equal(frow.get('charge_C'), float(req['charge_C']))
+                    or not _exact_json_equal(frow.get('velocity_m_s'), [float(x) for x in req['velocity_m_s']])
+                    or (frow.get('status') == 'ok' and not _is_finite_vec3(frow.get('force_N')))
+                    or (frow.get('status') != 'ok' and frow.get('force_N') is not None)):
+                raise RevisionError('wrong_revision', 'native force observation metadata/value disagrees with generated packet')
+            if version == 2 and probe_by_id[req['probe_id']]['status'] != 'ok' and frow['status'] == 'ok':
+                raise RevisionError('wrong_revision', 'native V2 force observation cannot be ok when its probe failed')
+            if version == 3:
+                for subkey in ('electric', 'magnetic'):
+                    sub = frow.get(subkey)
+                    if (not isinstance(sub, dict) or sub.get('status') not in valid_statuses
+                            or (sub.get('status') == 'ok' and not _is_finite_vec3(sub.get('force_N')))
+                            or (sub.get('status') != 'ok' and sub.get('force_N') is not None)):
+                        raise RevisionError('wrong_revision', f'native V3 {subkey} force contribution invalid')
+                if probe_by_id[req['probe_id']]['status'] != 'ok' and frow['magnetic']['status'] == 'ok':
+                    raise RevisionError('wrong_revision', 'native V3 magnetic force cannot be ok when magnetic probe failed')
+                if eprobe_by_id[req['probe_id']]['status'] != 'ok' and frow['electric']['status'] == 'ok':
+                    raise RevisionError('wrong_revision', 'native V3 electric force cannot be ok when electric probe failed')
+                if (frow['electric']['status'] != 'ok' or frow['magnetic']['status'] != 'ok') and frow['status'] == 'ok':
+                    raise RevisionError('wrong_revision', 'native V3 total force cannot be ok when a contribution failed')
+        all_rows.extend(forces)
+    if version == 4:
+        wires = report.get('wire_force_observations')
+        expected_wires = pkt['wire_force_observations']
+        if not isinstance(wires, list) or len(wires) != len(expected_wires):
+            raise RevisionError('wrong_revision', 'native wire force observations disagree with generated packet')
+        for wrow, req in zip(wires, expected_wires):
+            if (not isinstance(wrow, dict) or wrow.get('id') != req['id']
+                    or wrow.get('wire_id') != req['wire_id']
+                    or wrow.get('excluded_source_id') != req['wire_id']
+                    or wrow.get('status') not in valid_statuses
+                    or not _exact_json_equal(wrow.get('axis_distance_m'), float(req['axis_distance_m']))
+                    or (wrow.get('status') == 'ok' and not _is_finite_vec3(wrow.get('force_per_length_N_per_m')))
+                    or (wrow.get('status') != 'ok' and wrow.get('force_per_length_N_per_m') is not None)):
+                raise RevisionError('wrong_revision', 'native wire force observation metadata/value disagrees with generated packet')
+        all_rows.extend(wires)
+    good = sum(r.get('status') == 'ok' for r in all_rows)
+    expected_status = 'ok' if good == len(all_rows) else ('partial' if good else 'failed')
+    if report.get('status') != expected_status:
+        raise RevisionError('wrong_revision', 'native magnetic/electromagnetic report aggregate status disagrees with rows')
+
+
+def _verify_electric_field_report(pkt: dict, report: dict) -> None:
+    """Semantically bind an electric-field observations.run_packet report to its packet."""
+    valid_statuses = ('ok', 'domain_error', 'numerical_error')
+    if (not isinstance(report, dict)
+            or not _exact_json_equal(report.get('input'), pkt)
+            or report.get('kind') != 'electric'):
+        raise RevisionError('wrong_revision', 'native electric field report disagrees with generated packet')
+    results = report.get('results')
+    expected_obs = pkt['observations']
+    if not isinstance(results, list) or len(results) != len(expected_obs):
+        raise RevisionError('wrong_revision', 'native electric field results count disagrees with packet')
+    for row, req in zip(results, expected_obs):
+        if (not isinstance(row, dict) or row.get('id') != req['id']
+                or row.get('type') != 'field' or row.get('unit') != 'N/C'
+                or row.get('status') not in valid_statuses
+                or not _exact_json_equal(row.get('position_m'), [float(x) for x in req['position_m']])
+                or (row.get('status') == 'ok' and not _is_finite_vec3(row.get('value')))
+                or (row.get('status') != 'ok' and row.get('value') is not None)):
+            raise RevisionError('wrong_revision', 'native electric field result disagrees with generated packet')
+    good = sum(r.get('status') == 'ok' for r in results)
+    expected_status = 'ok' if good == len(results) else ('partial' if good else 'failed')
+    if report.get('status') != expected_status:
+        raise RevisionError('wrong_revision', 'native electric field report status disagrees with rows')
 
 
 def _potential_gauge_signature(revision: dict) -> dict[str, tuple]:
@@ -220,8 +573,8 @@ def lower(revision, investigation, analysis, presentation):
     mode = analysis['mode']
     if mode not in ('static', 'trajectory'):
         raise RevisionError('unsupported_analysis', 'only prescribed static probes and existing test trajectories are qualified')
-    if kind == 'static_magnetic_field' and mode != 'static':
-        raise RevisionError('unsupported_analysis', 'static_magnetic_field models support only static probe analyses')
+    if kind in ('static_magnetic_field', 'static_electromagnetic_field') and mode != 'static':
+        raise RevisionError('unsupported_analysis', f'{kind} models support only static probe/force analyses')
     if kind == 'lorentz_motion' and mode != 'trajectory':
         raise RevisionError('unsupported_analysis', 'lorentz_motion models support trajectory analyses; use static_magnetic_field for static probes')
     if mode == 'trajectory':
@@ -257,31 +610,8 @@ def lower(revision, investigation, analysis, presentation):
     requests = deepcopy(investigation['observations'])
     if not isinstance(requests, list) or not requests:
         raise ValueError('investigation observations must be a nonempty array')
-    if kind == 'static_magnetic_field':
-        seen_obs = set()
-        probes = []
-        for request in requests:
-            if not isinstance(request, dict):
-                raise ValueError('observation must be an object')
-            if 'particle_index' in request:
-                raise RevisionError('positional_reference', 'new investigations must not use positional particle_index')
-            if 'particle_id' in request:
-                raise RevisionError('wrong_role', 'static world-coordinate observations do not bind a particle')
-            exact_keys(request, ('id', 'type', 'position_m'))
-            if request['type'] != 'magnetic_field':
-                raise RevisionError('unsupported_analysis', 'static_magnetic_field investigations support magnetic_field probes')
-            oid = identifier(request['id'])
-            if oid in seen_obs:
-                raise ValueError(f'duplicate observation id: {oid}')
-            seen_obs.add(oid)
-            probes.append({'id': oid, 'position_m': request['position_m']})
-        packet = magnetic_packet_data(revision, probes)
-        from .magnetic_probes import validate_model as validate_magnetic_model
-        validate_magnetic_model(packet)
-        return packet, {'sources': source_map, 'particles': particle_map,
-                        'world_coordinate_probes': True, 'physical_time_origin_s': 0.,
-                        'plan': 'rebuild_existing_source_assembly; fresh requested calculations',
-                        'analysis_mode': mode, 'cached_cross_revision_results': False}
+    if kind in ('static_magnetic_field', 'static_electromagnetic_field'):
+        return _lower_static_em(revision, requests, presentation, source_map, particle_map)
     if kind == 'lorentz_motion':
         seen_obs = set()
         samples = analysis['samples']
@@ -392,20 +722,53 @@ def execute(store_path, reference_path, investigation_path, analysis_path, prese
         # without a completion/integrity marker, never relabelled unsupported physics.
         put(output/'mapping.json', encode(mapping))
         native_dir = output/'native'; native_dir.mkdir()
-        if revision['kind'] == 'static_magnetic_field':
+        if revision['kind'] in ('static_magnetic_field', 'static_electromagnetic_field'):
             from .magnetic_probes import evaluate as evaluate_magnetic
-            packet_bytes = encode(packet)
-            put(native_dir/'packet.json', packet_bytes)
-            report = evaluate_magnetic(packet_bytes)
-            put(native_dir/'result.json', encode(report))
-            result = {
-                'request_statuses': {p['probe_id']: p['status'] for p in report['probes']},
-                'unfulfilled_requests': {p['probe_id']: p['status'] for p in report['probes'] if p['status'] != 'ok'},
-                'render_ready': False,
-                'numerical_checks_passed': report['status'] == 'ok',
-                'verification_scope': 'native static_magnetic_field evaluation; no independent per-run reference implied',
-            }
-            complete = not result['unfulfilled_requests'] and result['numerical_checks_passed']
+            if 'native_packets' not in mapping:
+                packet_bytes = encode(packet)
+                put(native_dir/'packet.json', packet_bytes)
+                report = evaluate_magnetic(packet_bytes)
+                put(native_dir/'result.json', encode(report))
+                result = {
+                    'request_statuses': {p['probe_id']: p['status'] for p in report['probes']},
+                    'unfulfilled_requests': {p['probe_id']: p['status'] for p in report['probes'] if p['status'] != 'ok'},
+                    'render_ready': False,
+                    'numerical_checks_passed': report['status'] == 'ok',
+                    'verification_scope': 'native static_magnetic_field evaluation; no independent per-run reference implied',
+                }
+                complete = not result['unfulfilled_requests'] and result['numerical_checks_passed']
+            else:
+                packets_by_file = (
+                    packet['packets']
+                    if len(mapping['native_packets']) > 1
+                    else {mapping['native_packets'][0]['packet_file']: packet}
+                )
+                reports_by_slot = {}
+                packet_hashes = {}
+                for entry in mapping['native_packets']:
+                    pfile, rfile, slot = entry['packet_file'], entry['result_file'], entry['slot']
+                    pkt = packets_by_file[pfile]
+                    pkt_bytes = encode(pkt)
+                    put(native_dir/pfile, pkt_bytes)
+                    packet_hashes[pfile] = sha256(pkt_bytes)
+                    if entry['evaluator'] == 'magnetic_probes':
+                        rep = evaluate_magnetic(pkt_bytes)
+                    else:
+                        rep = run_packet(pkt)
+                    put(native_dir/rfile, encode(rep))
+                    reports_by_slot[slot] = rep
+                obs_rows = _extract_static_em_observations(mapping, reports_by_slot)
+                put(native_dir/'observations.json', encode({'packet_sha256': packet_hashes, 'results': obs_rows}))
+                unfulfilled = {r['id']: r['status'] for r in obs_rows if r['status'] != 'ok'}
+                checks_ok = all(rep['status'] == 'ok' for rep in reports_by_slot.values())
+                result = {
+                    'request_statuses': {r['id']: r['status'] for r in obs_rows},
+                    'unfulfilled_requests': unfulfilled,
+                    'render_ready': False,
+                    'numerical_checks_passed': checks_ok,
+                    'verification_scope': f'native {revision["kind"]} evaluation; no independent per-run reference implied',
+                }
+                complete = not unfulfilled and checks_ok
         elif revision['kind'] == 'lorentz_motion':
             from .lorentz_dynamics import evaluate as evaluate_lorentz
             packet_bytes = encode(packet)
@@ -575,22 +938,56 @@ def inspect_run(output, *, expected_reference=None):
     analysis = decode((output/'analysis.json').read_bytes())
     packet, mapping = lower(revision, inv,
                             analysis, decode((output/'presentation.json').read_bytes()))
+    if not _exact_json_equal(mapping, decode((output/'mapping.json').read_bytes())):
+        raise RevisionError('wrong_revision', 'native input or physical ID mapping belongs to another revision')
+    if revision['kind'] in ('static_magnetic_field', 'static_electromagnetic_field') and 'native_packets' in mapping:
+        packets_by_file = (
+            packet['packets']
+            if len(mapping['native_packets']) > 1
+            else {mapping['native_packets'][0]['packet_file']: packet}
+        )
+        reports_by_slot = {}
+        packet_hashes = {}
+        for entry in mapping['native_packets']:
+            pfile, rfile, slot = entry['packet_file'], entry['result_file'], entry['slot']
+            pkt = packets_by_file[pfile]
+            pkt_raw = (output/'native'/pfile).read_bytes()
+            if not _exact_json_equal(pkt, decode(pkt_raw)):
+                raise RevisionError('wrong_revision', f'native packet {pfile} belongs to another revision')
+            packet_hashes[pfile] = sha256(pkt_raw)
+            rep = decode((output/'native'/rfile).read_bytes())
+            if entry['evaluator'] == 'magnetic_probes':
+                _verify_magnetic_probes_report(pkt, pkt_raw, rep)
+            else:
+                _verify_electric_field_report(pkt, rep)
+            reports_by_slot[slot] = rep
+        obs_rows = _extract_static_em_observations(mapping, reports_by_slot)
+        expected_obs = {'packet_sha256': packet_hashes, 'results': obs_rows}
+        recorded_obs = decode((output/'native/observations.json').read_bytes())
+        if not _exact_json_equal(recorded_obs, expected_obs):
+            raise RevisionError('wrong_revision', 'recorded static magnetic/EM observations disagree with native results')
+        expected_statuses = {r['id']: r['status'] for r in obs_rows}
+        expected_unfulfilled = {r['id']: r['status'] for r in obs_rows if r['status'] != 'ok'}
+        expected_num_ok = all(rep['status'] == 'ok' for rep in reports_by_slot.values())
+        expected_complete = expected_num_ok and not expected_unfulfilled
+        if (summary.get('request_statuses') != expected_statuses
+                or summary.get('unfulfilled_requests') != expected_unfulfilled
+                or summary.get('numerical_checks_passed') is not expected_num_ok
+                or summary.get('render_ready') is not False
+                or summary.get('execution_complete') is not expected_complete
+                or summary.get('status') != ('complete' if expected_complete else 'partial')):
+            raise RevisionError('wrong_revision', 'summary acceptance flags disagree with native observations')
+        return run, revision, summary, recorded_obs
     packet_raw = (output/'native/packet.json').read_bytes()
-    if (not _exact_json_equal(packet, decode(packet_raw))
-            or not _exact_json_equal(mapping, decode((output/'mapping.json').read_bytes()))):
+    if not _exact_json_equal(packet, decode(packet_raw)):
         raise RevisionError('wrong_revision', 'native input or physical ID mapping belongs to another revision')
     report = decode((output/'native/result.json').read_bytes())
     if revision['kind'] in ('static_magnetic_field', 'lorentz_motion'):
         if report.get('input_sha256') != sha256(packet_raw):
             raise RevisionError('wrong_revision', 'native results belong to another generated packet')
         if revision['kind'] == 'static_magnetic_field':
-            probes = report.get('probes')
-            expected_probes = packet['probes']
-            if (not isinstance(probes, list) or len(probes) != len(expected_probes)
-                    or any(not isinstance(p, dict) or p.get('probe_id') != q['id']
-                           or not _exact_json_equal(p.get('position_m'), q['position_m'])
-                           for p, q in zip(probes, expected_probes))):
-                raise RevisionError('wrong_revision', 'native magnetic probes disagree with generated packet')
+            _verify_magnetic_probes_report(packet, packet_raw, report)
+            probes = report['probes']
             expected_statuses = {p['probe_id']: p['status'] for p in probes}
             expected_unfulfilled = {p['probe_id']: p['status'] for p in probes if p['status'] != 'ok'}
             expected_num_ok = report.get('status') == 'ok'
@@ -813,9 +1210,19 @@ def compare_runs(left, right):
     obs_ids = [obs['id'] for obs in ai['observations']]
     left_missing = asum.get('status', 'not_available')
     right_missing = bsum.get('status', 'not_available')
-    if ar['kind'] == 'static_magnetic_field':
+    if ar['kind'] in ('static_magnetic_field', 'static_electromagnetic_field'):
+        left_obs_path = Path(left) / 'native/observations.json'
+        right_obs_path = Path(right) / 'native/observations.json'
+        left_rows = (
+            decode(left_obs_path.read_bytes()) if (av is not None and left_obs_path.is_file())
+            else _magnetic_observation_rows(av or {})
+        )
+        right_rows = (
+            decode(right_obs_path.read_bytes()) if (bv is not None and right_obs_path.is_file())
+            else _magnetic_observation_rows(bv or {})
+        )
         measurements = study._comparisons(
-            _magnetic_observation_rows(av or {}), _magnetic_observation_rows(bv or {}),
+            left_rows, right_rows,
             observation_ids=obs_ids, baseline_missing_status=left_missing, variant_missing_status=right_missing,
         )
     elif ar['kind'] == 'lorentz_motion':
