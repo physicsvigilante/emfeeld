@@ -21,7 +21,7 @@ from scipy.constants import c, epsilon_0, mu_0
 from scipy.integrate import solve_ivp
 
 from .circular_loop_source import CircularCurrentLoop
-from .dynamics import Particle, Trajectory
+from .dynamics import Particle, Trajectory, kinetic_energy_array, scaled_potential_array
 from .fields import DomainError, Field, Superposition, scalar
 from .magnetic_probes import (
     SOURCE_TYPES,
@@ -86,7 +86,7 @@ def _total_magnetic_field(magnetic_sources, position):
         vectors.append(vec)
     try:
         total = [_component_sum(comp) for comp in zip(*vectors)]
-        if len(vectors) > 1 and any(isinstance(src, CircularCurrentLoop) for src in magnetic_sources):
+        if len(vectors) > 1:
             tagged = [(f"m{i}", src) for i, src in enumerate(magnetic_sources)]
             total = _refine_cancelled_loop_total(tagged, pos, None, total, vectors)
     except (OverflowError, ValueError) as exc:
@@ -229,12 +229,16 @@ def integrate_lorentz(
     for vel in v:
         _check_subluminal(vel, "sampled velocity_m_s")
 
-    with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
-        kinetic = 0.5 * particle.mass_kg * np.sum(v * v, axis=1)
+    try:
+        kinetic = kinetic_energy_array(particle.mass_kg, v)
         if electric_model is not None:
-            potential = particle.charge_C * electric_model.potential(r)
+            with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+                pot_vals = electric_model.potential(r)
+            potential = scaled_potential_array(particle.charge_C, pot_vals)
         else:
             potential = np.zeros(len(solution.t), dtype=float)
+    except FloatingPointError as exc:
+        raise RuntimeError(f"trajectory energies are nonfinite; {exc}") from exc
     if not np.isfinite(kinetic).all() or not np.isfinite(potential).all():
         raise RuntimeError("trajectory energies are nonfinite; check units and parameter scales")
     return Trajectory(solution.t, r, v, kinetic, potential, solution.nfev)

@@ -158,6 +158,41 @@ def _loop_symmetry_terms(
     return inv_key, axial_pair, radial_coeff
 
 
+def _wire_axis_pair(wire: InfiniteStraightWire, pt_exact: tuple[Fraction, Fraction, Fraction], axis: int):
+    """Exact (coeff, u_sq) such that B_axis = (mu0 / (2*pi)) * coeff / sqrt(u_sq)."""
+    ux, uy, uz = map(Fraction, wire.axis_direction)
+    ox, oy, oz = map(Fraction, wire.origin_m)
+    dx, dy, dz = pt_exact[0] - ox, pt_exact[1] - oy, pt_exact[2] - oz
+    cross = (uy * dz - uz * dy, uz * dx - ux * dz, ux * dy - uy * dx)
+    squared = cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]
+    if squared == 0:
+        return (Fraction(0), Fraction(1))
+    u_sq = ux * ux + uy * uy + uz * uz
+    coeff = Fraction(wire.current_A) * cross[axis] * u_sq / squared
+    return (coeff, u_sq)
+
+
+def _segment_invariant_and_coeff(
+    seg: FiniteStraightWireSegment, pt_exact: tuple[Fraction, Fraction, Fraction], axis: int
+):
+    """Exact rational invariant for the Biot-Savart prefactor and signed axis numerator."""
+    a = tuple(Fraction(x) for x in seg.start_m)
+    b = tuple(Fraction(x) for x in seg.end_m)
+    lv = tuple(bi - ai for ai, bi in zip(a, b))
+    r1 = tuple(pi - ai for pi, ai in zip(pt_exact, a))
+    r2 = tuple(pi - bi for pi, bi in zip(pt_exact, b))
+    r1_sq = r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]
+    r2_sq = r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2]
+    dot_r1_r2 = r1[0] * r2[0] + r1[1] * r2[1] + r1[2] * r2[2]
+    cross = (
+        lv[1] * r1[2] - lv[2] * r1[1],
+        lv[2] * r1[0] - lv[0] * r1[2],
+        lv[0] * r1[1] - lv[1] * r1[0],
+    )
+    inv_key = (r1_sq, r2_sq, dot_r1_r2) if r1_sq <= r2_sq else (r2_sq, r1_sq, dot_r1_r2)
+    return inv_key, Fraction(seg.current_A) * cross[axis]
+
+
 def _algebraically_cancel_sources(
     active_pairs: list[tuple],
     axis: int,
@@ -175,6 +210,8 @@ def _algebraically_cancel_sources(
       - UniformMagneticField groups whose exact Fraction sum on `axis` is 0.
     """
     coincident_loops: dict[tuple, list[tuple[CircularCurrentLoop, float, tuple[int, int, int], int, int]]] = {}
+    wires: list[tuple[InfiniteStraightWire, float]] = []
+    segment_groups: dict[tuple, list[tuple[FiniteStraightWireSegment, float, Fraction]]] = {}
     uniforms: list[tuple[UniformMagneticField, float]] = []
     others: list[tuple] = []
     for src, val in active_pairs:
@@ -187,6 +224,11 @@ def _algebraically_cancel_sources(
                 Fraction(src.radius_m),
             )
             coincident_loops.setdefault(coinc_key, []).append((src, val, prim_n, n_sq_int, orient))
+        elif isinstance(src, InfiniteStraightWire):
+            wires.append((src, val))
+        elif isinstance(src, FiniteStraightWireSegment):
+            inv_key, coeff = _segment_invariant_and_coeff(src, pt_exact, axis)
+            segment_groups.setdefault(inv_key, []).append((src, val, coeff))
         elif isinstance(src, UniformMagneticField):
             uniforms.append((src, val))
         else:
@@ -200,6 +242,15 @@ def _algebraically_cancel_sources(
             inv_key, axial_pair, radial_coeff = _loop_symmetry_terms(src, pt_exact, axis, prim_n, n_sq_int)
             loop_groups.setdefault(inv_key, []).append((src, val, axial_pair, radial_coeff))
     remaining = list(others)
+    if wires:
+        wire_pairs = [_wire_axis_pair(src, pt_exact, axis) for src, _ in wires]
+        if not _axial_pairs_cancel(wire_pairs):
+            remaining.extend(wires)
+    for group in segment_groups.values():
+        net_coeff = sum((coeff for _, _, coeff in group), Fraction(0))
+        if net_coeff == 0:
+            continue
+        remaining.extend((src, val) for src, val, _ in group)
     for items in loop_groups.values():
         net_radial = sum((rc for _, _, _, rc in items), Fraction(0))
         if net_radial == 0 and _axial_pairs_cancel([ap for _, _, ap, _ in items]):
@@ -212,15 +263,14 @@ def _algebraically_cancel_sources(
     return remaining
 
 
-def _refine_cancelled_loop_total(sources, position, exact_position, float_totals, vectors):
-    """Refine cancelled multi-source magnetic totals involving CircularCurrentLoop."""
+def _refine_cancelled_magnetic_total(sources, position, exact_position, float_totals, vectors):
+    """Refine cancelled multi-source magnetic totals across all supported magnetic source types."""
     pt_exact: tuple[Fraction, Fraction, Fraction] | None = None
     axes_to_refine: dict[int, list] = {}
     reconstructed_axes: dict[int, float] = {}
     for axis, (tot, comp) in enumerate(zip(float_totals, zip(*vectors))):
-        # Skip axes with no nonzero CircularCurrentLoop contribution BEFORE any magnitude math.
         active_pairs = [(src, v) for (_, src), v in zip(sources, comp) if v != 0.0]
-        if not active_pairs or not any(isinstance(src, CircularCurrentLoop) for src, _ in active_pairs):
+        if len(active_pairs) < 2:
             continue
         mag_frac = sum((abs(Fraction.from_float(v)) for _, v in active_pairs), Fraction(0))
         if abs(Fraction.from_float(tot)) * 2 >= mag_frac:
@@ -288,6 +338,9 @@ def _refine_cancelled_loop_total(sources, position, exact_position, float_totals
     return out
 
 
+_refine_cancelled_loop_total = _refine_cancelled_magnetic_total
+
+
 def _probe(ident, position, sources, *, electric=False, exact_position=None):
     unit_key = "E_N_C" if electric else "B_T"
     total_key = "total_" + unit_key
@@ -327,12 +380,8 @@ def _probe(ident, position, sources, *, electric=False, exact_position=None):
     else:
         try:
             totals = [_component_sum(component) for component in zip(*vectors)]
-            if (
-                not electric
-                and len(vectors) > 1
-                and any(isinstance(src, CircularCurrentLoop) for _, src in sources)
-            ):
-                totals = _refine_cancelled_loop_total(sources, position, exact_position, totals, vectors)
+            if not electric and len(vectors) > 1:
+                totals = _refine_cancelled_magnetic_total(sources, position, exact_position, totals, vectors)
             row[total_key] = totals
             row["status"] = "ok"
         except (OverflowError, ValueError):

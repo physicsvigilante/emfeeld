@@ -119,6 +119,40 @@ class InfiniteStraightWire:
         exact_point = tuple(Fraction(x) for x in coords)
         return tuple(_evaluate_exact_points(self, (exact_point,))[0])
 
+    def field_at_decimal(self, exact_position_m, min_prec: int = 64):
+        """High-precision Decimal B vector at exact Fraction coordinates for cancellation refinement."""
+        from decimal import Decimal, localcontext
+        from .circular_loop_source import _PI_DEC, _frac_to_dec
+
+        if self.current_A == 0:
+            return (Decimal(0), Decimal(0), Decimal(0))
+        ux, uy, uz = map(Fraction, self.axis_direction)
+        origin = tuple(map(Fraction, self.origin_m))
+        dx, dy, dz = (p - o for p, o in zip(exact_position_m, origin))
+        cross = (uy * dz - uz * dy, uz * dx - ux * dz, ux * dy - uy * dx)
+        squared = sum(x * x for x in cross)
+        axis_sq = ux * ux + uy * uy + uz * uz
+        origin_norm = Fraction(math.hypot(*self.origin_m))
+        axis_norm = Fraction(math.hypot(*self.axis_direction))
+        hypot_val = math.hypot(*(float(p) for p in exact_position_m))
+        if not math.isfinite(hypot_val):
+            raise ValueError('nonrepresentable magnetic probe norm')
+        resolution = Fraction(64 * math.ulp(1.0)) * axis_norm
+        uncertainty = resolution * (Fraction(hypot_val) + origin_norm)
+        if squared <= uncertainty**2:
+            raise WireAxisError('magnetic field undefined on or numerically unresolved near ideal wire axis')
+        with localcontext() as ctx:
+            ctx.prec = max(min_prec, 64) + 20
+            axis_norm_d = _frac_to_dec(axis_sq).sqrt()
+            coeff_d = (
+                Decimal.from_float(mu_0)
+                * Decimal.from_float(self.current_A)
+                * axis_norm_d
+                / (Decimal(2) * _PI_DEC)
+            )
+            sq_d = _frac_to_dec(squared)
+            return tuple(coeff_d * _frac_to_dec(c) / sq_d for c in cross)
+
 
 @dataclass(frozen=True)
 class WireState(InfiniteStraightWire):

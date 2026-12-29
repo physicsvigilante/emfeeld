@@ -104,7 +104,8 @@ def test_f05_lorentz_energy_gate_rejects_unresolved_precision_and_moving_zero_sc
     assert sum_a["render_ready"] is False
     assert sum_a["energy_checks"]["p"]["status"] == "unresolved_precision"
 
-    # Witness B: moving particle with mass = ulp(0.0), v = [2,0,0] -> K = [0,0], unresolved_zero_scale.
+    # Witness B: moving particle with mass = ulp(0.0), v = [2,0,0] -> K = 2*ulp(0.0) = 1e-323 J (F04),
+    # which still has resolution_ratio = 2.0 > 1e-4 -> unresolved_precision (partial, render_ready=False).
     doc_b = _lorentz_doc(mass=math.ulp(0.0), speed=2.0)
     dir_b = tmp_path / "f05b"
     dir_b.mkdir()
@@ -113,7 +114,25 @@ def test_f05_lorentz_energy_gate_rejects_unresolved_precision_and_moving_zero_sc
     assert sum_b["status"] == "partial"
     assert sum_b["numerical_checks_passed"] is False
     assert sum_b["render_ready"] is False
-    assert sum_b["energy_checks"]["p"]["status"] == "unresolved_zero_scale"
+    assert sum_b["energy_checks"]["p"]["status"] == "unresolved_precision"
+
+    # Witness C: moving zero-energy-scale trajectory (v != 0, K = U = 0) rejected as unresolved_zero_scale.
+    fake_pkt = _lorentz_doc(mass=1.0, speed=1.0)
+    fake_report = {
+        "trajectories": [{
+            "id": "p",
+            "status": "ok",
+            "time_s": [0.0, 1.0],
+            "position_m": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            "velocity_m_s": [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            "kinetic_J": [0.0, 0.0],
+            "potential_J": [0.0, 0.0],
+            "evaluations": 1,
+        }]
+    }
+    checks_c, ok_c = model_runs._evaluate_lorentz_energy_checks(fake_pkt, fake_report, 1e-4)
+    assert ok_c is False
+    assert checks_c["p"]["status"] == "unresolved_zero_scale"
 
 
 def test_f06_electric_and_gravity_named_comparisons_guard_potential_gauge(tmp_path):

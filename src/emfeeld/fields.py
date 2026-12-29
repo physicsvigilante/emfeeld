@@ -1,7 +1,7 @@
 """Static prescribed sources. SI everywhere; field = -gradient(potential)."""
 from dataclasses import dataclass
-import math
 from fractions import Fraction
+import math
 from typing import Protocol
 import numpy as np
 from scipy.constants import G, epsilon_0
@@ -105,6 +105,106 @@ def _radial_field(kind, strength, displacement, distance):
         distance_m[..., None] * distance_m[..., None] * distance_m[..., None])
     exponent = coefficient_e + strength_e + displacement_e - 3 * distance_e[..., None]
     return np.ldexp(fraction, exponent)
+
+
+def _line_field_exact_point(kind, strength, center, direction, point):
+    """Exact-rational 2*k*lambda*(a x (d x a))/|d x a|^2 with exact near-axis guard."""
+    dx = Fraction(float(point[0])) - Fraction(float(center[0]))
+    dy = Fraction(float(point[1])) - Fraction(float(center[1]))
+    dz = Fraction(float(point[2])) - Fraction(float(center[2]))
+    ax, ay, az = (Fraction(float(x)) for x in direction)
+    cx = dy * az - dz * ay
+    cy = dz * ax - dx * az
+    cz = dx * ay - dy * ax
+    cross_sq = cx * cx + cy * cy + cz * cz
+    # Preserve the established near-axis / singularity guard in exact arithmetic.
+    g2 = Fraction(_gamma(2))
+    g16 = Fraction(_gamma(16))
+    err = tuple(g2 * (abs(Fraction(float(pi))) + abs(Fraction(float(ci)))) for pi, ci in zip(point, center))
+    ad = (abs(dx), abs(dy), abs(dz))
+    aa = (abs(ax), abs(ay), abs(az))
+    ce = (
+        g16 * (ad[1] * aa[2] + ad[2] * aa[1]) + (err[1] * aa[2] + err[2] * aa[1]),
+        g16 * (ad[2] * aa[0] + ad[0] * aa[2]) + (err[2] * aa[0] + err[0] * aa[2]),
+        g16 * (ad[0] * aa[1] + ad[1] * aa[0]) + (err[0] * aa[1] + err[1] * aa[0]),
+    )
+    ce_sq = ce[0] * ce[0] + ce[1] * ce[1] + ce[2] * ce[2]
+    if cross_sq == 0 or cross_sq <= ce_sq:
+        raise DomainError("line-source field is singular on its axis; on boundary or numerically unresolved")
+    px = ay * cz - az * cy
+    py = az * cx - ax * cz
+    pz = ax * cy - ay * cx
+    coeff = Fraction(2.0 * (K if kind == "electric" else -G)) * Fraction(float(strength))
+    out = [0.0, 0.0, 0.0]
+    any_exact_nonzero = False
+    for idx, comp in enumerate((px, py, pz)):
+        if comp == 0:
+            continue
+        any_exact_nonzero = True
+        exact = coeff * comp / cross_sq
+        try:
+            val = float(exact)
+        except OverflowError as exc:
+            raise FloatingPointError("line-source field overflowed float64") from exc
+        if not math.isfinite(val):
+            raise FloatingPointError("nonfinite line-source field")
+        out[idx] = val
+    if any_exact_nonzero and out == [0.0, 0.0, 0.0]:
+        raise FloatingPointError("nonzero line-source field underflowed to zero")
+    return np.asarray(out, dtype=float)
+
+
+def _line_field(kind, strength, perpendicular, rho):
+    """Stable 2*k*lambda*d/rho^2 or -2*G*lambda*d/rho^2 using frexp/ldexp scaling."""
+    coeff_m, coeff_e = math.frexp(2.0 * (K if kind == "electric" else -G))
+    strength_m, strength_e = math.frexp(strength)
+    disp_m, disp_e = np.frexp(perpendicular)
+    rho_m, rho_e = np.frexp(rho)
+    fraction = coeff_m * strength_m * disp_m / (rho_m[..., None] * rho_m[..., None])
+    exponent = coeff_e + strength_e + disp_e - 2 * rho_e[..., None]
+    with np.errstate(over="raise", invalid="raise", under="ignore"):
+        result = np.ldexp(fraction, exponent)
+    nonzero_vec = np.any(perpendicular != 0.0, axis=-1) & (strength != 0.0)
+    zero_out = np.all(result == 0.0, axis=-1)
+    if np.any(nonzero_vec & zero_out):
+        raise FloatingPointError("nonzero line-source field underflowed to zero")
+    return result
+
+
+def _line_potential(kind, strength, rho, reference_radius):
+    """Stable -2*k*lambda*ln(rho/r0) or 2*G*lambda*ln(rho/r0) without quotient overflow/underflow.
+
+    Uses Sterbenz-exact subtraction log1p((rho - r0) / r0) whenever rho is within
+    a factor of two of reference_radius, and exponent-decomposed log outside that range.
+    """
+    rho_m, rho_e = np.frexp(rho)
+    ref_m, ref_e = math.frexp(reference_radius)
+    de = rho_e - ref_e
+    # Exact Sterbenz condition: 0.5 * r0 <= rho <= 2.0 * r0 without multiplying r0.
+    sterbenz = (de == 0) | ((de == 1) & (rho_m <= ref_m)) | ((de == -1) & (rho_m >= ref_m))
+    if np.ndim(rho) == 0:
+        if sterbenz:
+            log_ratio = np.asarray(math.log1p((float(rho) - reference_radius) / reference_radius), dtype=float)
+        else:
+            log_ratio = np.asarray(math.log(float(rho_m) / ref_m) + int(de) * math.log(2.0), dtype=float)
+    else:
+        log_ratio = np.empty_like(rho, dtype=float)
+        if np.any(sterbenz):
+            log_ratio[sterbenz] = np.log1p((rho[sterbenz] - reference_radius) / reference_radius)
+        far = ~sterbenz
+        if np.any(far):
+            log_ratio[far] = np.log(rho_m[far] / ref_m) + de[far] * math.log(2.0)
+    coeff_m, coeff_e = math.frexp(-2.0 * (K if kind == "electric" else -G))
+    strength_m, strength_e = math.frexp(strength)
+    log_m, log_e = np.frexp(log_ratio)
+    fraction = coeff_m * strength_m * log_m
+    exponent = coeff_e + strength_e + log_e
+    with np.errstate(over="raise", invalid="raise", under="ignore"):
+        result = np.ldexp(fraction, exponent)
+    nonzero_in = (log_ratio != 0.0) & (strength != 0.0)
+    if np.any(nonzero_in & (result == 0.0)):
+        raise FloatingPointError("nonzero line-source potential underflowed to zero")
+    return result
 
 
 @dataclass(frozen=True)
@@ -264,8 +364,8 @@ class InfiniteLine(Source):
         cross_error = (_gamma(16) * _cross_magnitudes(np.abs(d), np.abs(a))
                        + _cross_magnitudes(error, np.abs(a)))
         a2 = np.dot(a, a)
-        rho = np.linalg.norm(cross, axis=-1) / np.sqrt(a2)
-        uncertainty = (np.linalg.norm(cross_error, axis=-1) / np.sqrt(a2)
+        rho = np.hypot.reduce(cross, axis=-1) / np.sqrt(a2)
+        uncertainty = (np.hypot.reduce(cross_error, axis=-1) / np.sqrt(a2)
                        + _gamma(4) * rho)
         perpendicular = np.cross(a, cross) / a2
         return perpendicular, rho, uncertainty
@@ -278,14 +378,44 @@ class InfiniteLine(Source):
             return np.zeros(positions(points).shape[:-1])
         _, rho, uncertainty = self._geometry(points)
         _reject_unresolved(rho, uncertainty, "line-source potential is singular on its axis")
-        return -2 * self.coefficient * np.log(rho / self.reference_radius)
+        return _line_potential(self.kind, self.strength, rho, self.reference_radius)
 
     def field(self, points):
         if not self.strength:
             return np.zeros_like(positions(points))
-        d, rho, uncertainty = self._geometry(points)
-        _reject_unresolved(rho, uncertainty, "line-source field is singular on its axis")
-        return 2 * self.coefficient * d / rho[..., None] ** 2
+        p = positions(points)
+        # Classify extreme-scale or tilted-axis points BEFORE float64 cross products
+        # so vulnerable points never suffer premature underflow/overflow or fail under
+        # strict enclosing np.errstate(all="raise") contexts (e.g. V3 composition).
+        a_abs = np.abs(np.asarray(self.direction, dtype=float))
+        a_nonzero = a_abs[a_abs > 0.0]
+        a_min = min(float(np.min(a_nonzero)), 1.0) if a_nonzero.size else 1.0
+        a_max = float(np.max(a_abs))
+        with np.errstate(over="ignore", under="ignore"):
+            disp_abs = np.abs(p - self.center)
+            disp_max = np.max(disp_abs, axis=-1)
+            disp_min = np.min(np.where(disp_abs > 0.0, disp_abs, np.inf), axis=-1)
+            vulnerable = (
+                ~np.isfinite(disp_max)
+                | (disp_min * a_min * a_min < 1e-290)
+                | (disp_max * a_max > 1e140)
+            )
+        if not np.any(vulnerable):
+            d, rho, uncertainty = self._geometry(p)
+            _reject_unresolved(rho, uncertainty, "line-source field is singular on its axis")
+            return _line_field(self.kind, self.strength, d, rho)
+        if p.ndim == 1:
+            return _line_field_exact_point(self.kind, self.strength, self.center, self.direction, p)
+        result = np.empty_like(p, dtype=float)
+        safe = ~vulnerable
+        if np.any(safe):
+            d_s, rho_s, unc_s = self._geometry(p[safe])
+            _reject_unresolved(rho_s, unc_s, "line-source field is singular on its axis")
+            result[safe] = _line_field(self.kind, self.strength, d_s, rho_s)
+        for idx in np.argwhere(vulnerable):
+            key = tuple(idx)
+            result[key] = _line_field_exact_point(self.kind, self.strength, self.center, self.direction, p[key])
+        return result
 
 
 @dataclass(frozen=True)

@@ -124,6 +124,61 @@ class FiniteStraightWireSegment:
                 out[idx] = val
         return (out[0], out[1], out[2])
 
+    def field_at_decimal(self, exact_point: tuple[Fraction, Fraction, Fraction], min_prec: int = 64):
+        """High-precision Decimal B vector at exact Fraction coordinates for cancellation refinement."""
+        from .circular_loop_source import _PI_DEC as _FULL_PI_DEC
+
+        if self.current_A == 0.0:
+            return (Decimal(0), Decimal(0), Decimal(0))
+        a = tuple(Fraction(x) for x in self.start_m)
+        b = tuple(Fraction(x) for x in self.end_m)
+        seg = tuple(bi - ai for ai, bi in zip(a, b))
+        seg_sq = sum(x * x for x in seg)
+        r1 = tuple(pi - ai for pi, ai in zip(exact_point, a))
+        r2 = tuple(pi - bi for pi, bi in zip(exact_point, b))
+        r1_sq = sum(x * x for x in r1)
+        r2_sq = sum(x * x for x in r2)
+        cross = (
+            seg[1] * r1[2] - seg[2] * r1[1],
+            seg[2] * r1[0] - seg[0] * r1[2],
+            seg[0] * r1[1] - seg[1] * r1[0],
+        )
+        cross_sq = sum(x * x for x in cross)
+        dot_seg_r1 = sum(si * ri for si, ri in zip(seg, r1))
+        if dot_seg_r1 <= 0:
+            seg_dist_sq = r1_sq
+        elif dot_seg_r1 >= seg_sq:
+            seg_dist_sq = r2_sq
+        else:
+            seg_dist_sq = cross_sq / seg_sq
+        p_norm = math.hypot(*(float(x) for x in exact_point))
+        if not math.isfinite(p_norm):
+            raise ValueError("nonrepresentable magnetic probe norm")
+        endpoint_scale = max(math.hypot(*self.start_m), math.hypot(*self.end_m))
+        tol = _RES_FRAC * (Fraction(p_norm) + Fraction(endpoint_scale))
+        if seg_dist_sq <= tol * tol:
+            raise WireAxisError("magnetic field undefined on or numerically unresolved near wire segment")
+        if cross_sq == 0:
+            return (Decimal(0), Decimal(0), Decimal(0))
+        dot_r1_r2 = sum(x * y for x, y in zip(r1, r2))
+        with localcontext() as ctx:
+            ctx.prec = max(min_prec, 64) + 20
+            r1_d = _frac_to_dec(r1_sq).sqrt()
+            r2_d = _frac_to_dec(r2_sq).sqrt()
+            prod_d = r1_d * r2_d
+            dot_d = _frac_to_dec(dot_r1_r2)
+            if dot_r1_r2 >= 0:
+                sum_term = prod_d + dot_d
+            else:
+                sum_term = _frac_to_dec(cross_sq) / (prod_d - dot_d)
+            coeff_d = (
+                Decimal.from_float(mu_0)
+                * Decimal.from_float(self.current_A)
+                / (Decimal(4) * _FULL_PI_DEC)
+            )
+            factor_d = coeff_d * (r1_d + r2_d) / (prod_d * sum_term)
+            return tuple(Decimal(0) if cx == 0 else factor_d * _frac_to_dec(cx) for cx in cross)
+
     def field_at(self, position_m) -> np.ndarray:
         """Field B in tesla at a bounded finite 3-vector (static probe contract)."""
         if _contains_raw_bool(position_m):
