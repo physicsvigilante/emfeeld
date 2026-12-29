@@ -1179,7 +1179,7 @@ def test_lorentz_present_run_honors_bounds_and_entity_order_overrides(tmp_path, 
 def test_capabilities_lists_magnetic_and_lorentz_named_model_workflow():
     caps = get_capabilities()
     nm = caps["named_model_workflow"]
-    assert nm["supported_kinds"] == ["electric", "gravity", "static_magnetic_field", "lorentz_motion"]
+    assert nm["supported_kinds"] == ["electric", "gravity", "static_magnetic_field", "static_electromagnetic_field", "lorentz_motion"]
     assert "proposal_version 1 and 2" in nm["model_apply_proposals"]
     assert nm["static_magnetic_field"]["recorded_preview"] is False
     assert nm["lorentz_motion"]["recorded_preview"] is True

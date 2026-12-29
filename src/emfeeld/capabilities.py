@@ -19,6 +19,7 @@ from .observations import TYPES, ID_PATTERN
 from .magnetic_probes import SOURCE_TYPES as MAGNETIC_SOURCE_TYPES
 from .model_revisions import (LORENTZ_ELECTRIC_SOURCE_TYPES,
                               MAGNETIC_SOURCE_TYPES as NAMED_MAGNETIC_SOURCE_TYPES,
+                              STATIC_ELECTRIC_SOURCE_TYPES,
                               allowed_property_edits)
 from .sweeps import SUPPORTED_KINDS as SWEEP_SUPPORTED_KINDS
 from .trajectory_samples import QUANTITIES, SOLVER_SETTINGS
@@ -198,6 +199,25 @@ def _admitted_sweep_properties(kind: str) -> dict:
                 for stype in sorted(NAMED_MAGNETIC_SOURCE_TYPES)
             }
         }
+    if kind == 'static_electromagnetic_field':
+        magnetic_sources = {
+            stype: _filter(
+                allowed_property_edits(kind, 'source', stype),
+                set(MAGNETIC_SOURCE_TYPES[stype][1]),
+            )
+            for stype in sorted(NAMED_MAGNETIC_SOURCE_TYPES)
+        }
+        electric_sources = {}
+        for stype in sorted(STATIC_ELECTRIC_SOURCE_TYPES):
+            req, opt = source_keys('electric', stype)
+            electric_sources[stype] = _filter(
+                allowed_property_edits(kind, 'source', stype),
+                (set(req) | set(opt)) - {'type'},
+            )
+        return {
+            'magnetic_source': magnetic_sources,
+            'electric_source': electric_sources,
+        }
     if kind == 'lorentz_motion':
         magnetic_sources = {
             stype: _filter(
@@ -343,14 +363,24 @@ def get_capabilities() -> dict:
                 'python -m emfeeld.sweeps run SPEC.json --store STORE --using SEALED_RUN --output NEW_DIR',
                 'python -m emfeeld.sweeps inspect SWEEP_DIR',
             ],
-            'supported_kinds': ['electric', 'gravity', 'static_magnetic_field', 'lorentz_motion'],
+            'supported_kinds': ['electric', 'gravity', 'static_magnetic_field', 'static_electromagnetic_field', 'lorentz_motion'],
             'model_apply_proposals': 'bounded to proposal_version 1 and 2 across all supported kinds; use model revise + model run for proposal_version 3 atomic edits',
             'static_magnetic_field': {
                 'import_version': 1,
+                'supported_source_model_versions': [1, 2, 4],
                 'analysis_modes': ['static'],
-                'observations': ['magnetic_field'],
+                'observations': ['magnetic_field', 'magnetic_force', 'wire_force_per_length'],
                 'revisions': 'V1 property edits (current_A, radius_m, center_m, axis_direction, start_m, end_m, normal, B_T, wire origin_m), V2 add_source/remove_source, V3 atomic edits',
                 'sweeps': _admitted_sweep_properties('static_magnetic_field'),
+                'recorded_preview': False,
+            },
+            'static_electromagnetic_field': {
+                'import_version': 1,
+                'supported_source_model_versions': [3],
+                'analysis_modes': ['static'],
+                'observations': ['magnetic_field', 'electric_field', 'magnetic_force', 'electromagnetic_force', 'wire_force_per_length'],
+                'revisions': 'V1 property edits (magnetic sources, electric sources without uniform origin_m or line reference_radius_m gauge shifts), V2 add_source/remove_source (retaining at least one magnetic and one electric source), V3 atomic edits',
+                'sweeps': _admitted_sweep_properties('static_electromagnetic_field'),
                 'recorded_preview': False,
             },
             'lorentz_motion': {

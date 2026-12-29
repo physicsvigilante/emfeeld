@@ -31,6 +31,7 @@ MAGNETIC_SOURCE_TYPES = frozenset((
     'finite_straight_wire_segment', 'circular_current_loop',
 ))
 LORENTZ_ELECTRIC_SOURCE_TYPES = frozenset(('point', 'solid_sphere', 'line', 'uniform'))
+STATIC_ELECTRIC_SOURCE_TYPES = frozenset(('point', 'solid_sphere', 'shell', 'line', 'plane', 'uniform'))
 PROPERTY_UNITS = {'charge_C':'C', 'mass_kg':'kg', 'radius_m':'m', 'center_m':'m',
                   'origin_m':'m', 'position_m':'m', 'velocity_m_s':'m/s',
                   'direction':'1', 'normal':'1', 'reference_radius_m':'m',
@@ -122,14 +123,76 @@ def scene_data(revision: dict, *, duration_s=1., samples=2,
             'duration_s': duration_s, 'samples': samples, 'bounds_m': list(bounds_m)}
 
 
-def magnetic_packet_data(revision: dict, probes: list[dict]) -> dict:
-    """Lower a static_magnetic_field snapshot to a model_version 1 packet."""
+def _magnetic_source_records(revision: dict) -> list[dict]:
     entities = revision['entities']
+    if revision['kind'] == 'static_magnetic_field':
+        return [{'id': k, **deepcopy(entities[k]['properties'])} for k in revision['source_order']]
+    return [
+        {'id': k, **deepcopy(entities[k]['properties'])}
+        for k in revision['source_order']
+        if entities[k]['properties'].get('type') in MAGNETIC_SOURCE_TYPES
+    ]
+
+
+def _electric_source_records(revision: dict) -> list[dict]:
+    entities = revision['entities']
+    return [
+        {'id': k, **deepcopy(entities[k]['properties'])}
+        for k in revision['source_order']
+        if entities[k]['properties'].get('type') in STATIC_ELECTRIC_SOURCE_TYPES
+    ]
+
+
+def magnetic_packet_data(revision: dict, probes: list[dict], *, force_observations: list[dict] | None = None) -> dict:
+    """Lower a static_magnetic_field (or magnetic slice of static_electromagnetic_field) to V1/V2."""
+    sources = _magnetic_source_records(revision)
+    if force_observations is None:
+        return {
+            'model_version': 1,
+            'kind': 'static_magnetic_field',
+            'sources': sources,
+            'probes': deepcopy(probes),
+        }
     return {
-        'model_version': 1,
+        'model_version': 2,
         'kind': 'static_magnetic_field',
-        'sources': [{'id': k, **deepcopy(entities[k]['properties'])} for k in revision['source_order']],
+        'sources': sources,
         'probes': deepcopy(probes),
+        'force_observations': deepcopy(force_observations),
+    }
+
+
+def wire_force_packet_data(revision: dict, wire_force_observations: list[dict]) -> dict:
+    """Lower a static_magnetic_field (or magnetic slice of static_electromagnetic_field) to V4."""
+    return {
+        'model_version': 4,
+        'kind': 'static_magnetic_field',
+        'sources': _magnetic_source_records(revision),
+        'wire_force_observations': deepcopy(wire_force_observations),
+    }
+
+
+def electromagnetic_packet_data(revision: dict, probes: list[dict], force_observations: list[dict]) -> dict:
+    """Lower a static_electromagnetic_field snapshot to a model_version 3 packet."""
+    entities = revision['entities']
+    magnetic_sources = []
+    electric_sources = []
+    for k in revision['source_order']:
+        props = deepcopy(entities[k]['properties'])
+        stype = props.get('type')
+        if stype in MAGNETIC_SOURCE_TYPES:
+            magnetic_sources.append({'id': k, **props})
+        elif stype in STATIC_ELECTRIC_SOURCE_TYPES:
+            electric_sources.append({'id': k, **props})
+        else:
+            raise ValueError(f'unsupported source type for static_electromagnetic_field: {stype}')
+    return {
+        'model_version': 3,
+        'kind': 'static_electromagnetic_field',
+        'sources': magnetic_sources,
+        'electric_sources': electric_sources,
+        'probes': deepcopy(probes),
+        'force_observations': deepcopy(force_observations),
     }
 
 
@@ -175,6 +238,18 @@ def allowed_property_edits(kind: str, role: str, source_type: str | None = None)
                 props.add('origin_m')
             allowed['component_property'] = props
             allowed['external_input'] = {'B_T'}
+    elif kind == 'static_electromagnetic_field':
+        if role == 'source':
+            if source_type in MAGNETIC_SOURCE_TYPES:
+                props = {'current_A', 'radius_m', 'center_m', 'axis_direction', 'start_m', 'end_m', 'normal'}
+                if source_type == 'infinite_straight_wire':
+                    props.add('origin_m')
+                allowed['component_property'] = props
+                allowed['external_input'] = {'B_T'}
+            else:
+                # Electric sources keep the no-gauge-shift rule (no origin_m or reference_radius_m).
+                allowed['component_property'] = set(STRENGTHS) | {'radius_m', 'center_m', 'direction', 'normal'}
+                allowed['external_input'] = {'field_N_C'}
     elif kind == 'lorentz_motion':
         if role == 'source':
             if source_type in MAGNETIC_SOURCE_TYPES:
@@ -212,6 +287,32 @@ def validate_and_expand_source(kind: str, raw_props: dict, origin: dict) -> tupl
         from .magnetic_probes import validate_source
         validate_source(props)
         return props, {key: deepcopy(origin) for key in props}
+    if kind == 'static_electromagnetic_field':
+        if not isinstance(props, dict) or not isinstance(props.get('type'), str):
+            raise ValueError('source must be an object with a string type')
+        stype = props['type']
+        if stype in MAGNETIC_SOURCE_TYPES:
+            from .magnetic_probes import validate_source
+            validate_source(props)
+            return props, {key: deepcopy(origin) for key in props}
+        if stype in STATIC_ELECTRIC_SOURCE_TYPES:
+            import numpy as np
+            with np.errstate(all='raise'):
+                try:
+                    source_from_dict('electric', props)
+                except (FloatingPointError, OverflowError) as exc:
+                    raise ValueError('unrepresentable electric source') from exc
+            provenance = {key: deepcopy(origin) for key in props}
+            for key in source_keys('electric', stype)[1]:
+                if key not in props:
+                    props[key] = deepcopy(DEFAULTS[key])
+                    provenance[key] = {
+                        'origin': 'source_convention',
+                        'reason': 'Expanded existing scene-v1 parser default, not a source given',
+                        'evidence': f'scene-v1 default for source.{key}',
+                    }
+            return props, provenance
+        raise ValueError(f'unsupported source type for static_electromagnetic_field: {stype}')
     if kind == 'lorentz_motion':
         if not isinstance(props, dict) or not isinstance(props.get('type'), str):
             raise ValueError('source must be an object with a string type')
@@ -241,8 +342,8 @@ def validate_and_expand_source(kind: str, raw_props: dict, origin: dict) -> tupl
 
 def validate_and_expand_particle(kind: str, raw_props: dict, origin: dict) -> tuple[dict, dict]:
     """Validate a test-particle dict for `kind` and expand explicit defaults."""
-    if kind == 'static_magnetic_field':
-        raise RevisionError('unsupported_change', 'static_magnetic_field models do not contain test particles')
+    if kind in ('static_magnetic_field', 'static_electromagnetic_field'):
+        raise RevisionError('unsupported_change', f'{kind} models do not contain test particles')
     props = deepcopy(raw_props)
     required = ('mass_kg', 'position_m', 'velocity_m_s')
     if kind in ('electric', 'lorentz_motion'):
@@ -337,6 +438,15 @@ def validate_snapshot(revision: dict) -> None:
             raise ValueError('static_magnetic_field models cannot contain test particles')
         from .magnetic_probes import validate_model as validate_magnetic_model
         validate_magnetic_model(magnetic_packet_data(revision, [{'id': 'probe0', 'position_m': [0.0, 0.0, 0.0]}]))
+    elif kind == 'static_electromagnetic_field':
+        if revision['particle_order']:
+            raise ValueError('static_electromagnetic_field models cannot contain test particles')
+        from .magnetic_probes import validate_packet as validate_magnetic_packet
+        validate_magnetic_packet(electromagnetic_packet_data(
+            revision,
+            [{'id': 'probe0', 'position_m': [0.0, 0.0, 0.0]}],
+            [{'id': 'force0', 'probe_id': 'probe0', 'charge_C': 0.0, 'velocity_m_s': [0.0, 0.0, 0.0]}],
+        ))
     elif kind == 'lorentz_motion':
         from .lorentz_dynamics import validate_model as validate_lorentz_model
         validate_lorentz_model(lorentz_packet_data(revision, {'duration_s': 1.0, 'samples': 2}))
@@ -517,8 +627,8 @@ class ModelStore:
             raise ValueError('default input origin must be explicit; computed/unknown values need targeted records')
         entities = {}
         if isinstance(original, dict) and original.get('kind') == 'static_magnetic_field':
-            from .magnetic_probes import validate_model as validate_magnetic_model
-            validate_magnetic_model(original)
+            from .magnetic_probes import validate_packet as validate_magnetic_packet
+            validate_magnetic_packet(original)
             expected_source_ids = [s['id'] for s in original['sources']]
             if spec['source_ids'] != expected_source_ids or spec['particle_ids'] != []:
                 raise ValueError('static_magnetic_field import must match exact source IDs and have empty particle_ids')
@@ -533,6 +643,29 @@ class ModelStore:
                 prov = {p: {**deepcopy(default_origin),
                     'evidence': f"{default_origin['evidence']}; original sha256={sha256(raw)}; sources[{i}].{p}"} for p in props}
                 entities[key] = {'role': 'source', 'properties': props, 'provenance': prov}
+        elif isinstance(original, dict) and original.get('kind') == 'static_electromagnetic_field':
+            from .magnetic_probes import validate_packet as validate_magnetic_packet
+            validate_magnetic_packet(original)
+            expected_source_ids = ([s['id'] for s in original['sources']]
+                                   + [s['id'] for s in original['electric_sources']])
+            if spec['source_ids'] != expected_source_ids or spec['particle_ids'] != []:
+                raise ValueError('static_electromagnetic_field import must match exact magnetic/electric source IDs and have empty particle_ids')
+            title = spec['model_id']
+            kind = 'static_electromagnetic_field'
+            for group_name, rows in (('sources', original['sources']),
+                                     ('electric_sources', original['electric_sources'])):
+                for i, row in enumerate(rows):
+                    key = row['id']
+                    identifier(key)
+                    if key in entities:
+                        raise RevisionError('duplicate_identity', 'duplicate ID across physical entities')
+                    raw_props = {k: deepcopy(v) for k, v in row.items() if k != 'id'}
+                    origin_with_ev = {**deepcopy(default_origin),
+                        'evidence': f"{default_origin['evidence']}; original sha256={sha256(raw)}; {group_name}[{i}]"}
+                    props, prov = validate_and_expand_source('static_electromagnetic_field', raw_props, origin_with_ev)
+                    for p in raw_props:
+                        prov[p]['evidence'] = f"{default_origin['evidence']}; original sha256={sha256(raw)}; {group_name}[{i}].{p}"
+                    entities[key] = {'role': 'source', 'properties': props, 'provenance': prov}
         elif isinstance(original, dict) and original.get('kind') == 'lorentz_motion':
             from .lorentz_dynamics import validate_model as validate_lorentz_model
             validate_lorentz_model(original)

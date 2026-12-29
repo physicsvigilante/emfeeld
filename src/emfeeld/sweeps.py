@@ -19,7 +19,7 @@ from .model_revisions import (INTENTS, ModelStore, RevisionError, allowed_proper
                               identifier, identity, put, sha256)
 
 LIMIT = 8
-SUPPORTED_KINDS = ('electric', 'gravity', 'static_magnetic_field', 'lorentz_motion')
+SUPPORTED_KINDS = ('electric', 'gravity', 'static_magnetic_field', 'static_electromagnetic_field', 'lorentz_motion')
 _CAPTURED_SETTINGS = ('investigation.json', 'analysis.json', 'presentation.json')
 
 

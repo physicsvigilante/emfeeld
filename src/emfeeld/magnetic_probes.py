@@ -465,36 +465,11 @@ def validate_source(record: dict, *, context: str = "source"):
     return factory(**{k: record[k] for k in params})
 
 
-def validate_model(model: dict):
-    """Validate a model_version 1 static_magnetic_field dict without evaluating probes."""
+def validate_packet(model: dict):
+    """Validate a model_version 1, 2, 3, or 4 magnetic/electromagnetic packet without evaluating fields."""
     if not isinstance(model, dict):
-        raise ValueError("static_magnetic_field model must be a JSON object")
+        raise ValueError("magnetic/electromagnetic model must be a JSON object")
     version = model.get("model_version")
-    if type(version) is not int or version != 1:
-        raise ValueError("unsupported static_magnetic_field model_version")
-    _keys(model, ("model_version", "kind", "sources", "probes"), "field model")
-    if model["kind"] != "static_magnetic_field":
-        raise ValueError("expected kind static_magnetic_field")
-    sources = []
-    for ident, record in _records(model, "sources"):
-        kind = record.get("type")
-        if not isinstance(kind, str) or kind not in SOURCE_TYPES:
-            raise ValueError(f"unsupported magnetic source type for {ident}")
-        factory, params = SOURCE_TYPES[kind]
-        _keys(record, ("id", "type", *params), ident)
-        sources.append((ident, factory(**{k: record[k] for k in params})))
-    probes = []
-    for ident, record in _records(model, "probes"):
-        _keys(record, ("id", "position_m"), ident)
-        probes.append((ident, _vec(record["position_m"], "position_m", 1e5)))
-    return sources, probes
-
-
-def evaluate(raw: bytes):
-    """Validate the complete authored model before evaluating any probe."""
-    model = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_pairs,
-                       parse_float=_float_token, parse_constant=_float_token)
-    version = model.get("model_version") if isinstance(model, dict) else None
     if type(version) is not int or version not in (1, 2, 3, 4):
         raise ValueError("unsupported magnetic model_version")
     if version == 4:
@@ -539,22 +514,7 @@ def evaluate(raw: bytes):
             if any(not math.isfinite(x) or abs(x) > 1e5 for x in position):
                 raise ValueError("wire observation position_m outside bounded coordinate range")
             wire_requests.append((ident, wire_id, wire, distance, position, position_exact))
-        wire_rows = [
-            _wire_force_observation(
-                ident, wire_id, wire, distance, position, position_exact,
-                [(sid, src) for sid, src in sources if sid != wire_id],
-            )
-            for ident, wire_id, wire, distance, position, position_exact in wire_requests
-        ]
-        good = sum(row["status"] == "ok" for row in wire_rows)
-        return dict(
-            report_version=version,
-            kind=model["kind"],
-            input_sha256=hashlib.sha256(raw).hexdigest(),
-            mu_0_T_m_per_A=mu_0,
-            wire_force_observations=wire_rows,
-            status="ok" if good == len(wire_rows) else ("partial" if good else "failed"),
-        )
+        return {"version": version, "sources": sources, "wire_requests": wire_requests}
     electric_sources = []
     if version == 3:
         magnetic_ids = {ident for ident, _ in sources}
@@ -585,6 +545,67 @@ def evaluate(raw: bytes):
             if sum(Fraction(v)**2 for v in velocity) >= Fraction(c)**2:
                 raise ValueError("test charge speed must be below the speed of light")
             requests.append((ident, ref, charge, velocity))
+    return {
+        "version": version,
+        "sources": sources,
+        "electric_sources": electric_sources,
+        "probes": probes,
+        "requests": requests,
+    }
+
+
+def validate_model(model: dict):
+    """Validate a model_version 1 static_magnetic_field dict without evaluating probes."""
+    if not isinstance(model, dict):
+        raise ValueError("static_magnetic_field model must be a JSON object")
+    version = model.get("model_version")
+    if type(version) is not int or version != 1:
+        raise ValueError("unsupported static_magnetic_field model_version")
+    _keys(model, ("model_version", "kind", "sources", "probes"), "field model")
+    if model["kind"] != "static_magnetic_field":
+        raise ValueError("expected kind static_magnetic_field")
+    sources = []
+    for ident, record in _records(model, "sources"):
+        kind = record.get("type")
+        if not isinstance(kind, str) or kind not in SOURCE_TYPES:
+            raise ValueError(f"unsupported magnetic source type for {ident}")
+        factory, params = SOURCE_TYPES[kind]
+        _keys(record, ("id", "type", *params), ident)
+        sources.append((ident, factory(**{k: record[k] for k in params})))
+    probes = []
+    for ident, record in _records(model, "probes"):
+        _keys(record, ("id", "position_m"), ident)
+        probes.append((ident, _vec(record["position_m"], "position_m", 1e5)))
+    return sources, probes
+
+
+def evaluate(raw: bytes):
+    """Validate the complete authored model before evaluating any probe."""
+    model = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_pairs,
+                       parse_float=_float_token, parse_constant=_float_token)
+    parsed = validate_packet(model)
+    version = parsed["version"]
+    sources = parsed["sources"]
+    if version == 4:
+        wire_rows = [
+            _wire_force_observation(
+                ident, wire_id, wire, distance, position, position_exact,
+                [(sid, src) for sid, src in sources if sid != wire_id],
+            )
+            for ident, wire_id, wire, distance, position, position_exact in parsed["wire_requests"]
+        ]
+        good = sum(row["status"] == "ok" for row in wire_rows)
+        return dict(
+            report_version=version,
+            kind=model["kind"],
+            input_sha256=hashlib.sha256(raw).hexdigest(),
+            mu_0_T_m_per_A=mu_0,
+            wire_force_observations=wire_rows,
+            status="ok" if good == len(wire_rows) else ("partial" if good else "failed"),
+        )
+    electric_sources = parsed["electric_sources"]
+    probes = parsed["probes"]
+    requests = parsed["requests"]
 
     rows = [_probe(ident, p, sources) for ident, p in probes]
     report = dict(report_version=version, kind=model["kind"], input_sha256=hashlib.sha256(raw).hexdigest(),
