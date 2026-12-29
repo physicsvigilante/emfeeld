@@ -551,6 +551,8 @@ def test_negative_guards_tamper_detection_and_comparison_overflow_for_forces(tmp
     t2 = tmp_path / "tamper-v3-status"
     shutil.copytree(base_dir, t2)
     res_tampered = decode((t2 / "native/result.json").read_bytes())
+    res_tampered["electric_probes"][0]["contributions"][0]["status"] = "domain_error"
+    res_tampered["electric_probes"][0]["contributions"][0]["E_N_C"] = None
     res_tampered["electric_probes"][0]["status"] = "domain_error"
     res_tampered["electric_probes"][0]["total_E_N_C"] = None
     res_tampered["force_observations"][0]["electric"]["status"] = "domain_error"
@@ -558,7 +560,7 @@ def test_negative_guards_tamper_detection_and_comparison_overflow_for_forces(tmp
     res_tampered["status"] = "partial"
     (t2 / "native/result.json").write_bytes(encode(res_tampered))
     _reseal_run(t2)
-    with pytest.raises(RevisionError, match="cannot be ok"):
+    with pytest.raises(RevisionError, match="must propagate exact contribution error class"):
         model_runs.inspect_run(t2)
 
     # 6. F08 comparison against rejected run preserves observation ID and status='rejected'.
@@ -883,3 +885,178 @@ def test_r2_inspect_run_and_compare_block_planted_files_and_report_tampering(tmp
     _check_v3_file_tamper("bad-consts", "electric_result.json", lambda r: r.__setitem__("constants_SI", {"G": 0.0, "epsilon_0": 999.0}))
     _check_v3_file_tamper("bad-row-kind", "electric_result.json", lambda r: r["results"][0].__setitem__("kind", "gravity"))
     _check_v3_file_tamper("bad-ver", "electric_result.json", lambda r: r.__setitem__("observation_result_version", 2))
+
+
+def test_r3_inspect_run_blocks_injected_results_key_v4_geometry_and_error_class_tampering(tmp_path):
+    """Regressions for PR #89 Round 2 P1 (Witness 1/1b), P2-A (Witness 2), and P2-B (Witness 3a/3b/3c)."""
+    def _reseal_run(rdir: Path):
+        (rdir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(rdir)}))
+
+    def _reseal_sweep(sdir: Path):
+        (sdir / "integrity.json").write_bytes(encode({"files": sweeps._inventory(sdir)}))
+
+    # --- P1 Witness 1 & 1b: Injected top-level "results" key in legacy V1 native/result.json ---
+    v1_dir = tmp_path / "v1"
+    v1_dir.mkdir()
+    (store_v1, root_v1), sids_v1 = _import_example(v1_dir, "examples/magnetic/two_wires.json", "v1-r3")
+    obs_v1 = [{"id": "p0", "type": "magnetic_field", "position_m": [0.5, 0.5, 0.0]}]
+    sum_v1, base_v1 = _run_static(v1_dir, store_v1, root_v1, sids_v1, obs_v1, "v1-base", "run-v1-base")
+    assert sum_v1["execution_complete"] is True
+
+    hijack = tmp_path / "v1-hijack"
+    shutil.copytree(base_v1, hijack)
+    rep_h = decode((hijack / "native/result.json").read_bytes())
+    rep_h["results"] = [{"id": "p0", "status": "ok", "unit": "T", "value": [999.0, -888.0, 777.0]}]
+    (hijack / "native/result.json").write_bytes(encode(rep_h))
+    _reseal_run(hijack)
+    with pytest.raises(RevisionError, match="disagrees with generated packet"):
+        model_runs.inspect_run(hijack)
+    with pytest.raises(RevisionError, match="disagrees with generated packet"):
+        model_runs.compare_runs(base_v1, hijack)
+
+    # Witness 1b: same injection inside a V1 sweep member must fail sweeps.inspect_sweep.
+    first_wire_id = sids_v1[0]
+    first_curr = store_v1.read(root_v1)[0]["entities"][first_wire_id]["properties"]["current_A"]
+    sw_spec = _write(
+        v1_dir / "sw-v1.json",
+        {
+            "sweep_version": 1,
+            "id": "v1-sw-r3",
+            "parent": root_v1,
+            "target_id": first_wire_id,
+            "expected_role": "source",
+            "category": "component_property",
+            "property": "current_A",
+            "expected_value": first_curr,
+            "values": [first_curr + 1.0],
+            "scenario_intent": "teacher_hypothesis",
+            "provenance": _origin("V1 sweep top-level key hijack regression"),
+        },
+    )
+    sw_out = v1_dir / "sw-out"
+    assert sweeps.run_sweep(sw_spec, store_path=store_v1.path, using=base_v1, output=sw_out)["status"] == "complete"
+    sw_hijack = tmp_path / "sw-hijack"
+    shutil.copytree(sw_out, sw_hijack)
+    mrep = decode((sw_hijack / "member-01/run/native/result.json").read_bytes())
+    mrep["results"] = [{"id": "p0", "status": "ok", "unit": "T", "value": [12345.0, 0.0, 0.0]}]
+    (sw_hijack / "member-01/run/native/result.json").write_bytes(encode(mrep))
+    _reseal_run(sw_hijack / "member-01/run")
+    _reseal_sweep(sw_hijack)
+    with pytest.raises(RevisionError, match="disagrees with generated packet"):
+        sweeps.inspect_sweep(sw_hijack)
+
+    # --- P2-B Witness 3b: Fabricated domain_error on V1 probe when all contributions are ok ---
+    fab_v1 = tmp_path / "v1-fab-domain"
+    shutil.copytree(base_v1, fab_v1)
+    rep_f = decode((fab_v1 / "native/result.json").read_bytes())
+    rep_f["probes"][0]["status"] = "domain_error"
+    rep_f["probes"][0]["total_B_T"] = None
+    rep_f["status"] = "failed"
+    (fab_v1 / "native/result.json").write_bytes(encode(rep_f))
+    sum_f = decode((fab_v1 / "summary.json").read_bytes())
+    sum_f.update(
+        status="partial",
+        execution_complete=False,
+        numerical_checks_passed=False,
+        request_statuses={"p0": "domain_error"},
+        unfulfilled_requests={"p0": "domain_error"},
+    )
+    (fab_v1 / "summary.json").write_bytes(encode(sum_f))
+    _reseal_run(fab_v1)
+    with pytest.raises(RevisionError, match="cannot report domain_error"):
+        model_runs.inspect_run(fab_v1)
+
+    # --- P2-A Witness 2: V4 position_m / tangent tampering & deletion ---
+    v4_dir = tmp_path / "v4"
+    v4_dir.mkdir()
+    (store_v4, root_v4), sids_v4 = _import_example(v4_dir, "examples/magnetic/parallel_wires_force.json", "v4-r3")
+    obs_v4 = [{"id": "fw", "type": "wire_force_per_length", "wire_id": "wire_right", "axis_distance_m": 0.0}]
+    sum_v4, base_v4 = _run_static(v4_dir, store_v4, root_v4, sids_v4, obs_v4, "v4-base", "run-v4")
+    assert sum_v4["execution_complete"] is True
+
+    for tag, mutator in (
+        ("bad-pos", lambda w: w.__setitem__("position_m", [99999.0, -99999.0, 0.0])),
+        ("bad-tan", lambda w: w.__setitem__("tangent", [0.0, 0.0, -1.0])),
+        ("del-geom", lambda w: (w.pop("position_m", None), w.pop("tangent", None))),
+    ):
+        tdir = tmp_path / f"v4-{tag}"
+        shutil.copytree(base_v4, tdir)
+        rep = decode((tdir / "native/result.json").read_bytes())
+        mutator(rep["wire_force_observations"][0])
+        (tdir / "native/result.json").write_bytes(encode(rep))
+        _reseal_run(tdir)
+        with pytest.raises(RevisionError):
+            model_runs.inspect_run(tdir)
+
+    # --- P2-B Witness 3a: V2 relabeling probe domain_error as force numerical_error ---
+    v2_dir = tmp_path / "v2"
+    v2_dir.mkdir()
+    (store_v2, root_v2), sids_v2 = _import_example(v2_dir, "examples/magnetic/test_charge_force.json", "v2-r3")
+    obs_v2 = [{"id": "f_axis", "type": "magnetic_force", "position_m": [0.0, 0.0, 0.0],
+               "charge_C": 1e-6, "velocity_m_s": [1.0, 0.0, 0.0]}]
+    sum_v2, base_v2 = _run_static(v2_dir, store_v2, root_v2, sids_v2, obs_v2, "v2-sing", "run-v2-sing")
+    assert sum_v2["status"] == "partial"
+    assert sum_v2["unfulfilled_requests"] == {"f_axis": "domain_error"}
+    relab_v2 = tmp_path / "v2-relabel"
+    shutil.copytree(base_v2, relab_v2)
+    rep2 = decode((relab_v2 / "native/result.json").read_bytes())
+    rep2["force_observations"][0]["status"] = "numerical_error"
+    (relab_v2 / "native/result.json").write_bytes(encode(rep2))
+    obs2 = decode((relab_v2 / "native/observations.json").read_bytes())
+    obs2["results"][0]["status"] = "numerical_error"
+    (relab_v2 / "native/observations.json").write_bytes(encode(obs2))
+    s2 = decode((relab_v2 / "summary.json").read_bytes())
+    s2["request_statuses"]["f_axis"] = "numerical_error"
+    s2["unfulfilled_requests"]["f_axis"] = "numerical_error"
+    (relab_v2 / "summary.json").write_bytes(encode(s2))
+    _reseal_run(relab_v2)
+    with pytest.raises(RevisionError, match="preserve failed probe status"):
+        model_runs.inspect_run(relab_v2)
+
+    # --- P2-B Witness 3c: V3 relabeling electric_probe domain_error as numerical_error ---
+    v3_dir = tmp_path / "v3"
+    v3_dir.mkdir()
+    v3_doc = {
+        "model_version": 3,
+        "kind": "static_electromagnetic_field",
+        "sources": [{"id": "b0", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 1.0]}],
+        "electric_sources": [{"id": "q0", "type": "point", "charge_C": 1e-9, "center_m": [0.0, 0.0, 0.0]}],
+        "probes": [{"id": "p0", "position_m": [0.0, 0.0, 0.0]}],
+        "force_observations": [{"id": "f0", "probe_id": "p0", "charge_C": 1e-6, "velocity_m_s": [1.0, 0.0, 0.0]}],
+    }
+    v3_src = _write(v3_dir / "src.json", v3_doc)
+    v3_assign = _write(
+        v3_dir / "assign.json",
+        {
+            "import_version": 1,
+            "model_id": "v3-r3",
+            "revision_id": "root",
+            "source_sha256": sha256(v3_src.read_bytes()),
+            "source_ids": ["b0", "q0"],
+            "particle_ids": [],
+            "default_origin": _origin(),
+            "interpretation": _interpretation("V3 singularity relabeling regression"),
+        },
+    )
+    store_v3, root_v3 = ModelStore.import_legacy(v3_src, v3_assign, v3_dir / "store")
+    obs_v3 = [{"id": "f0", "type": "electromagnetic_force", "position_m": [0.0, 0.0, 0.0],
+               "charge_C": 1e-6, "velocity_m_s": [1.0, 0.0, 0.0]}]
+    sum_v3, base_v3 = _run_static(v3_dir, store_v3, root_v3, ["b0", "q0"], obs_v3, "v3-sing", "run-v3-sing")
+    assert sum_v3["unfulfilled_requests"] == {"f0": "domain_error"}
+    relab_v3 = tmp_path / "v3-relabel"
+    shutil.copytree(base_v3, relab_v3)
+    rep3 = decode((relab_v3 / "native/result.json").read_bytes())
+    rep3["force_observations"][0]["electric"]["status"] = "numerical_error"
+    rep3["force_observations"][0]["status"] = "numerical_error"
+    (relab_v3 / "native/result.json").write_bytes(encode(rep3))
+    obs3 = decode((relab_v3 / "native/observations.json").read_bytes())
+    obs3["results"][0]["electric_status"] = "numerical_error"
+    obs3["results"][0]["status"] = "numerical_error"
+    (relab_v3 / "native/observations.json").write_bytes(encode(obs3))
+    s3 = decode((relab_v3 / "summary.json").read_bytes())
+    s3["request_statuses"]["f0"] = "numerical_error"
+    s3["unfulfilled_requests"]["f0"] = "numerical_error"
+    (relab_v3 / "summary.json").write_bytes(encode(s3))
+    _reseal_run(relab_v3)
+    with pytest.raises(RevisionError, match="preserve failed electric probe status"):
+        model_runs.inspect_run(relab_v3)

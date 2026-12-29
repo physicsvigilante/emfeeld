@@ -290,13 +290,21 @@ def _verify_magnetic_probes_report(pkt: dict, pkt_raw: bytes, report: dict) -> N
     from scipy.constants import epsilon_0 as scipy_eps0, mu_0 as scipy_mu0
 
     valid_statuses = ('ok', 'domain_error', 'numerical_error')
+    expected_top_keys = {
+        1: {'report_version', 'kind', 'input_sha256', 'mu_0_T_m_per_A', 'probes', 'status'},
+        2: {'report_version', 'kind', 'input_sha256', 'mu_0_T_m_per_A', 'probes', 'force_observations', 'status'},
+        3: {'report_version', 'kind', 'input_sha256', 'mu_0_T_m_per_A', 'epsilon_0_F_per_m',
+            'probes', 'electric_probes', 'force_observations', 'status'},
+        4: {'report_version', 'kind', 'input_sha256', 'mu_0_T_m_per_A', 'wire_force_observations', 'status'},
+    }
+    version = pkt['model_version']
     if (not isinstance(report, dict)
+            or set(report.keys()) != expected_top_keys.get(version)
             or report.get('input_sha256') != sha256(pkt_raw)
-            or report.get('report_version') != pkt['model_version']
+            or report.get('report_version') != version
             or report.get('kind') != pkt['kind']
             or not _exact_json_equal(report.get('mu_0_T_m_per_A'), float(scipy_mu0))):
         raise RevisionError('wrong_revision', 'native magnetic/electromagnetic report disagrees with generated packet')
-    version = pkt['model_version']
     if version == 3 and not _exact_json_equal(report.get('epsilon_0_F_per_m'), float(scipy_eps0)):
         raise RevisionError('wrong_revision', 'native V3 report epsilon_0 disagrees with runtime constant')
 
@@ -313,10 +321,14 @@ def _verify_magnetic_probes_report(pkt: dict, pkt_raw: bytes, report: dict) -> N
                 raise RevisionError('wrong_revision', f'{label} entry invalid for source {sid}')
             if c['status'] != 'ok':
                 failures.add(c['status'])
-        if 'domain_error' in failures and parent_status != 'domain_error':
-            raise RevisionError('wrong_revision', f'{label} domain_error must propagate to parent status')
-        if 'domain_error' not in failures and 'numerical_error' in failures and parent_status != 'numerical_error':
-            raise RevisionError('wrong_revision', f'{label} numerical_error must propagate to parent status')
+        if 'domain_error' in failures:
+            if parent_status != 'domain_error':
+                raise RevisionError('wrong_revision', f'{label} domain_error must propagate to parent status')
+        elif 'numerical_error' in failures:
+            if parent_status != 'numerical_error':
+                raise RevisionError('wrong_revision', f'{label} numerical_error must propagate to parent status')
+        elif parent_status == 'domain_error':
+            raise RevisionError('wrong_revision', f'{label} cannot report domain_error when all source contributions succeeded')
 
     all_rows = []
     probe_by_id = {}
@@ -367,8 +379,13 @@ def _verify_magnetic_probes_report(pkt: dict, pkt_raw: bytes, report: dict) -> N
                     or (frow.get('status') == 'ok' and not _is_finite_vec3(frow.get('force_N')))
                     or (frow.get('status') != 'ok' and frow.get('force_N') is not None)):
                 raise RevisionError('wrong_revision', 'native force observation metadata/value disagrees with generated packet')
-            if version == 2 and probe_by_id[req['probe_id']]['status'] != 'ok' and frow['status'] == 'ok':
-                raise RevisionError('wrong_revision', 'native V2 force observation cannot be ok when its probe failed')
+            if version == 2:
+                pstatus = probe_by_id[req['probe_id']]['status']
+                if pstatus != 'ok':
+                    if frow['status'] != pstatus:
+                        raise RevisionError('wrong_revision', 'native V2 force observation must preserve failed probe status')
+                elif frow['status'] == 'domain_error':
+                    raise RevisionError('wrong_revision', 'native V2 force observation cannot report domain_error when its probe succeeded')
             if version == 3:
                 for subkey in ('electric', 'magnetic'):
                     sub = frow.get(subkey)
@@ -376,20 +393,36 @@ def _verify_magnetic_probes_report(pkt: dict, pkt_raw: bytes, report: dict) -> N
                             or (sub.get('status') == 'ok' and not _is_finite_vec3(sub.get('force_N')))
                             or (sub.get('status') != 'ok' and sub.get('force_N') is not None)):
                         raise RevisionError('wrong_revision', f'native V3 {subkey} force contribution invalid')
-                if probe_by_id[req['probe_id']]['status'] != 'ok' and frow['magnetic']['status'] == 'ok':
-                    raise RevisionError('wrong_revision', 'native V3 magnetic force cannot be ok when magnetic probe failed')
-                if eprobe_by_id[req['probe_id']]['status'] != 'ok' and frow['electric']['status'] == 'ok':
-                    raise RevisionError('wrong_revision', 'native V3 electric force cannot be ok when electric probe failed')
-                if (frow['electric']['status'] != 'ok' or frow['magnetic']['status'] != 'ok') and frow['status'] == 'ok':
-                    raise RevisionError('wrong_revision', 'native V3 total force cannot be ok when a contribution failed')
+                mp_status = probe_by_id[req['probe_id']]['status']
+                ep_status = eprobe_by_id[req['probe_id']]['status']
+                if mp_status != 'ok':
+                    if frow['magnetic']['status'] != mp_status:
+                        raise RevisionError('wrong_revision', 'native V3 magnetic force must preserve failed magnetic probe status')
+                elif frow['magnetic']['status'] == 'domain_error':
+                    raise RevisionError('wrong_revision', 'native V3 magnetic force cannot report domain_error when magnetic probe succeeded')
+                if ep_status != 'ok':
+                    if frow['electric']['status'] != ep_status:
+                        raise RevisionError('wrong_revision', 'native V3 electric force must preserve failed electric probe status')
+                elif frow['electric']['status'] == 'domain_error':
+                    raise RevisionError('wrong_revision', 'native V3 electric force cannot report domain_error when electric probe succeeded')
+                sub_statuses = (frow['electric']['status'], frow['magnetic']['status'])
+                if any(s != 'ok' for s in sub_statuses):
+                    expected_total = 'domain_error' if 'domain_error' in sub_statuses else 'numerical_error'
+                    if frow['status'] != expected_total:
+                        raise RevisionError('wrong_revision', 'native V3 total force must propagate exact contribution error class')
+                elif frow['status'] == 'domain_error':
+                    raise RevisionError('wrong_revision', 'native V3 total force cannot report domain_error when both contributions succeeded')
         all_rows.extend(forces)
     if version == 4:
+        from .magnetic_probes import validate_packet as validate_magnetic_packet
+
         wires = report.get('wire_force_observations')
         expected_wires = pkt['wire_force_observations']
+        parsed_wire_reqs = validate_magnetic_packet(pkt)['wire_requests']
         src_by_id = {s['id']: s for s in pkt['sources']}
         if not isinstance(wires, list) or len(wires) != len(expected_wires):
             raise RevisionError('wrong_revision', 'native wire force observations disagree with generated packet')
-        for wrow, req in zip(wires, expected_wires):
+        for wrow, req, (_, _, wire_obj, _, exp_pos, _) in zip(wires, expected_wires, parsed_wire_reqs):
             ext_status = wrow.get('external_B_status') if isinstance(wrow, dict) else None
             if (not isinstance(wrow, dict) or wrow.get('id') != req['id']
                     or wrow.get('wire_id') != req['wire_id']
@@ -397,6 +430,8 @@ def _verify_magnetic_probes_report(pkt: dict, pkt_raw: bytes, report: dict) -> N
                     or wrow.get('status') not in valid_statuses
                     or ext_status not in valid_statuses
                     or not _exact_json_equal(wrow.get('axis_distance_m'), float(req['axis_distance_m']))
+                    or not _exact_json_equal(wrow.get('position_m'), list(exp_pos))
+                    or not _exact_json_equal(wrow.get('tangent'), list(wire_obj.axis_direction))
                     or not _exact_json_equal(wrow.get('current_A'), float(src_by_id[req['wire_id']]['current_A']))
                     or (ext_status == 'ok' and not _is_finite_vec3(wrow.get('external_B_T')))
                     or (ext_status != 'ok' and wrow.get('external_B_T') is not None)
@@ -405,8 +440,11 @@ def _verify_magnetic_probes_report(pkt: dict, pkt_raw: bytes, report: dict) -> N
                 raise RevisionError('wrong_revision', 'native wire force observation metadata/value disagrees with generated packet')
             ext_ids = [sid for sid in mag_source_ids if sid != req['wire_id']]
             _verify_contributions(wrow.get('external_contributions'), ext_ids, 'B_T', ext_status, 'V4 external_contributions')
-            if ext_status != 'ok' and wrow['status'] != ext_status:
-                raise RevisionError('wrong_revision', 'native V4 wire force cannot succeed or change status when external_B failed')
+            if ext_status != 'ok':
+                if wrow['status'] != ext_status:
+                    raise RevisionError('wrong_revision', 'native V4 wire force cannot succeed or change status when external_B failed')
+            elif wrow['status'] == 'domain_error':
+                raise RevisionError('wrong_revision', 'native V4 wire force cannot report domain_error when external_B succeeded')
         all_rows.extend(wires)
     good = sum(r.get('status') == 'ok' for r in all_rows)
     expected_status = 'ok' if good == len(all_rows) else ('partial' if good else 'failed')
@@ -1271,14 +1309,16 @@ def compare_runs(left, right):
     left_missing = asum.get('status', 'not_available')
     right_missing = bsum.get('status', 'not_available')
     if ar['kind'] in ('static_magnetic_field', 'static_electromagnetic_field'):
-        left_rows = (
-            av if (isinstance(av, dict) and 'results' in av)
-            else _magnetic_observation_rows(av or {})
-        )
-        right_rows = (
-            bv if (isinstance(bv, dict) and 'results' in bv)
-            else _magnetic_observation_rows(bv or {})
-        )
+        def _static_em_rows(folder, inspected_val):
+            if inspected_val is None:
+                return {}
+            mapping = decode((Path(folder) / 'mapping.json').read_bytes())
+            if 'native_packets' in mapping:
+                return inspected_val
+            return _magnetic_observation_rows(inspected_val)
+
+        left_rows = _static_em_rows(left, av)
+        right_rows = _static_em_rows(right, bv)
         measurements = study._comparisons(
             left_rows, right_rows,
             observation_ids=obs_ids, baseline_missing_status=left_missing, variant_missing_status=right_missing,
