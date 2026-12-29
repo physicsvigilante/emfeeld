@@ -18,10 +18,10 @@ Extends the existing immutable named-model workflow (`emfeeld.model_revisions`, 
 
 ## Supported Operations
 
-| Domain (`kind`) | Analysis Modes | Observations | Revisions | Recorded View (`model view` / `model apply --render`) |
-|---|---|---|---|---|
-| `static_magnetic_field` | `static` | `magnetic_field` (`id`, `type`, `position_m`) | V1 property edits, V2 `add_source`/`remove_source`, V3 atomic edits (`model revise`; `model apply` is bounded to V1/V2) | Unavailable (`render_ready: false`) |
-| `lorentz_motion` | `trajectory` | `trajectory_sample` (`id`, `type`, `particle_id`, `quantity`, `sample_index`) | V1 property edits, V2 `add_source`/`remove_source`/`add_particle`/`remove_particle`, V3 atomic edits (`model revise`; `model apply` is bounded to V1/V2) | Supported via recorded `lorentz_view` honoring `bounds_m`, `entity_order`, `camera`, `replay_seconds` (no re-solve) |
+| Domain (`kind`) | Analysis Modes | Observations | Revisions | Bounded Sweeps (`python -m emfeeld.sweeps`) | Recorded View (`model view` / `model apply --render`) |
+|---|---|---|---|---|---|
+| `static_magnetic_field` | `static` | `magnetic_field` (`id`, `type`, `position_m`) | V1 property edits, V2 `add_source`/`remove_source`, V3 atomic edits (`model revise`; `model apply` is bounded to V1/V2) | Qualified for V1 admitted properties (`B_T` via `external_input`; `current_A`, `radius_m`, `center_m`, `axis_direction`, `start_m`, `end_m`, `normal`, and wire `origin_m` via `component_property`) | Unavailable (`render_ready: false`) |
+| `lorentz_motion` | `trajectory` | `trajectory_sample` (`id`, `type`, `particle_id`, `quantity`, `sample_index`) | V1 property edits, V2 `add_source`/`remove_source`/`add_particle`/`remove_particle`, V3 atomic edits (`model revise`; `model apply` is bounded to V1/V2) | Qualified for V1 admitted magnetic source, non-gauge electric source, and particle properties (`mass_kg`/`charge_C` via `component_property`; `position_m`/`velocity_m_s` via `initial_condition`) | Supported via recorded `lorentz_view` honoring `bounds_m`, `entity_order`, `camera`, `replay_seconds` (no re-solve) |
 
 `lorentz_motion` `trajectory_sample` quantities and SI units: `position` (`m`), `velocity` (`m/s`), `speed` (`m/s`), `kinetic_energy` (`J`), `potential_energy` (`J`), `total_energy` (`J`).
 
@@ -37,5 +37,6 @@ Extends the existing immutable named-model workflow (`emfeeld.model_revisions`, 
 
 - `model apply` (`emfeeld.model_cli.apply_revision`) remains bounded to V1 and V2 proposals across all supported kinds, matching the existing repository contract; use `model revise` + `model run` for V3 atomic proposals.
 
-- `sweeps`, `scenario_comparisons`, and `scenario_ensembles` remain bounded to `electric` and `gravity` models in this slice.
+- `scenario_comparisons` and `scenario_ensembles` remain bounded to `electric` and `gravity` models in this slice.
+- Bounded one-property `sweeps` (`emfeeld.sweeps`) explicitly enforce `SUPPORTED_KINDS` and `allowed_property_edits` during preflight before creating output or mutating the model store: gauge-shifting properties (`uniform.origin_m`, `line.reference_radius_m`), wrong categories, and unsupported model kinds are refused cleanly at preflight; per-member physical rejections, bad probes, stale computed dependencies, trajectory/energy failures, and numerical comparison range errors are retained as `rejected`/`partial` members without altering the baseline or completed sibling members.
 - `static_magnetic_field` `model_version` 2/3/4 (force observations, wire forces, mixed static EM) and dedicated conductor-domain image solvers (`grounded_conducting_plane`, `conducting_sphere`, `conducting_cavity`) remain standalone commands.

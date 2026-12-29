@@ -14,10 +14,11 @@ import sys
 from . import model_runs
 from .output_safety import protect_saved_evidence
 from .model_cli import _settings
-from .model_revisions import (INTENTS, ModelStore, RevisionError, check_reference,
-                              decode, encode, exact_keys, identifier, put, sha256)
+from .model_revisions import (INTENTS, ModelStore, RevisionError, allowed_property_edits,
+                              check_reference, decode, encode, exact_keys, identifier, put, sha256)
 
 LIMIT = 8
+SUPPORTED_KINDS = ('electric', 'gravity', 'static_magnetic_field', 'lorentz_motion')
 
 
 def _inventory(folder: Path):
@@ -54,12 +55,24 @@ def validate_spec(spec, parent):
     for key in ('reason', 'evidence'):
         if not isinstance(spec['provenance'][key], str) or not spec['provenance'][key].strip():
             raise ValueError('sweep provenance requires a nonempty reason and evidence')
+    if parent.get('kind') not in SUPPORTED_KINDS:
+        raise RevisionError('unsupported_kind',
+                            f"sweeps are not qualified for model kind: {parent.get('kind')}")
     row = parent['entities'].get(spec['target_id'])
     if row is None or row['role'] != spec['expected_role']:
         raise RevisionError('wrong_role', 'sweep target must be a pre-existing physical ID with the asserted role')
     field = spec['property']
     if not isinstance(field, str) or field not in row['properties']:
         raise RevisionError('unknown_property', 'sweep property must exist in the pinned parent')
+    allowed = allowed_property_edits(
+        parent['kind'],
+        row['role'],
+        row['properties'].get('type') if row['role'] == 'source' else None,
+    )
+    category = spec['category']
+    if not isinstance(category, str) or category not in allowed or field not in allowed[category]:
+        raise RevisionError('unsupported_change',
+                            'sweep property/category is not qualified for this role/type/domain')
     actual = row['properties'][field]
     if not _same_value(actual, spec['expected_value']):
         raise RevisionError('old_value_mismatch', 'expected sweep baseline value does not match the pinned parent')
@@ -188,9 +201,10 @@ def run_sweep(spec_path, *, store_path, using, output):
                     # turn a fulfilled native run into a fulfilled investigation.
                     admitted = ('variant_minus_baseline',
                                 'separate_event_states_not_equal_times')
-                    if ([m.get('id') for m in measurements] != requested_ids or
-                            any(m.get('comparison') not in admitted
-                                for m in measurements)):
+                    if (comparison.get('status') != 'complete'
+                            or [m.get('id') for m in measurements] != requested_ids
+                            or any(m.get('comparison') not in admitted
+                                   for m in measurements)):
                         row['status'] = 'partial'
                         row['reason'] = 'native comparison unavailable for at least one observation'
             report['members'].append(row)
@@ -262,7 +276,8 @@ def inspect_sweep(output):
     requested_ids = [obs['id'] for obs in inv['observations']]
     # Failed/rejected native baselines have sealed evidence too. Inspect them
     # without claiming their calculations succeeded.
-    _, _, base_summary, _ = model_runs.inspect_run(output/'baseline', expected_reference=report['parent'])
+    _, base_revision, base_summary, _ = model_runs.inspect_run(output/'baseline', expected_reference=report['parent'])
+    validate_spec(spec, base_revision)
     if (report.get('baseline', {}).get('status') != base_summary['status']
             or report.get('baseline', {}).get('reference') != report['parent']):
         raise RevisionError('sweep_integrity', 'sweep baseline summary disagrees with inspected baseline run')
@@ -322,7 +337,8 @@ def inspect_sweep(output):
             measurements = expected_cmp['measurements']
             expected_status = (
                 'partial'
-                if ([m.get('id') for m in measurements] != requested_ids
+                if (expected_cmp.get('status') != 'complete'
+                    or [m.get('id') for m in measurements] != requested_ids
                     or any(m.get('comparison') not in admitted for m in measurements))
                 else 'complete'
             )
