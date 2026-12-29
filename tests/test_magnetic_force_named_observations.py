@@ -731,3 +731,155 @@ def test_capabilities_bidirectional_alignment_for_static_electromagnetic_field(t
                 else:
                     with pytest.raises((RevisionError, ValueError)):
                         sweeps.validate_spec(spec, parent)
+
+
+def test_r2_inspect_run_and_compare_block_planted_files_and_report_tampering(tmp_path):
+    """Regressions for PR #89 Round 1 P1 (planted native/observations.json) and P2 (V1-V4 & electric report tampering)."""
+    def _reseal_run(rdir: Path):
+        (rdir / "integrity.json").write_bytes(encode({"files": model_runs._inventory(rdir)}))
+
+    def _reseal_sweep(sdir: Path):
+        (sdir / "integrity.json").write_bytes(encode({"files": sweeps._inventory(sdir)}))
+
+    # --- P1: Planted native/observations.json in legacy V1 static_magnetic_field run & sweep ---
+    v1_dir = tmp_path / "v1"
+    v1_dir.mkdir()
+    (store_v1, root_v1), sids_v1 = _import_example(v1_dir, "examples/magnetic/two_wires.json", "v1-plant")
+    obs_v1 = [{"id": "p0", "type": "magnetic_field", "position_m": [0.5, 0.5, 0.0]}]
+    sum_v1, base_v1 = _run_static(v1_dir, store_v1, root_v1, sids_v1, obs_v1, "v1-base", "run-v1-base")
+    assert sum_v1["execution_complete"] is True
+
+    planted = tmp_path / "v1-planted"
+    shutil.copytree(base_v1, planted)
+    (planted / "native/observations.json").write_bytes(
+        encode({"results": [{"id": "p0", "status": "ok", "unit": "T", "value": [999.0, -888.0, 777.0]}]})
+    )
+    _reseal_run(planted)
+    with pytest.raises(RevisionError, match="unexpected or missing V1 magnetic artifacts"):
+        model_runs.inspect_run(planted)
+    with pytest.raises(RevisionError, match="unexpected or missing V1 magnetic artifacts"):
+        model_runs.compare_runs(base_v1, planted)
+
+    # Also verify planted native/observations.json inside a V1 sweep member is rejected by inspect_sweep.
+    first_wire_id = sids_v1[0]
+    first_curr = store_v1.read(root_v1)[0]["entities"][first_wire_id]["properties"]["current_A"]
+    sw_spec = _write(
+        v1_dir / "sw-v1.json",
+        {
+            "sweep_version": 1,
+            "id": "v1-sw",
+            "parent": root_v1,
+            "target_id": first_wire_id,
+            "expected_role": "source",
+            "category": "component_property",
+            "property": "current_A",
+            "expected_value": first_curr,
+            "values": [first_curr + 1.0],
+            "scenario_intent": "teacher_hypothesis",
+            "provenance": _origin("V1 sweep plant regression"),
+        },
+    )
+    sw_out = v1_dir / "sw-out"
+    assert sweeps.run_sweep(sw_spec, store_path=store_v1.path, using=base_v1, output=sw_out)["status"] == "complete"
+    sw_planted = tmp_path / "sw-planted"
+    shutil.copytree(sw_out, sw_planted)
+    (sw_planted / "member-01/run/native/observations.json").write_bytes(
+        encode({"results": [{"id": "p0", "status": "ok", "unit": "T", "value": [12345.0, 0.0, 0.0]}]})
+    )
+    _reseal_run(sw_planted / "member-01/run")
+    _reseal_sweep(sw_planted)
+    with pytest.raises(RevisionError, match="unexpected or missing V1 magnetic artifacts"):
+        sweeps.inspect_sweep(sw_planted)
+
+    # --- P2-1: V4 wire_force_per_length semantic tamper checks ---
+    v4_dir = tmp_path / "v4"
+    v4_dir.mkdir()
+    (store_v4, root_v4), sids_v4 = _import_example(v4_dir, "examples/magnetic/parallel_wires_force.json", "v4-tamper")
+    obs_v4 = [{"id": "fw", "type": "wire_force_per_length", "wire_id": "wire_right", "axis_distance_m": 0.0}]
+    sum_v4, base_v4 = _run_static(v4_dir, store_v4, root_v4, sids_v4, obs_v4, "v4-base", "run-v4")
+    assert sum_v4["execution_complete"] is True
+
+    def _check_v4_tamper(tag: str, mutator):
+        tdir = tmp_path / f"v4-{tag}"
+        shutil.copytree(base_v4, tdir)
+        rep = decode((tdir / "native/result.json").read_bytes())
+        mutator(rep)
+        (tdir / "native/result.json").write_bytes(encode(rep))
+        _reseal_run(tdir)
+        with pytest.raises(RevisionError):
+            model_runs.inspect_run(tdir)
+
+    def _v4_ext_failed(rep):
+        w = rep["wire_force_observations"][0]
+        w["external_B_status"] = "domain_error"
+        w["external_B_T"] = None
+        w["external_contributions"][0]["status"] = "domain_error"
+        w["external_contributions"][0]["B_T"] = None
+
+    def _v4_bad_current(rep):
+        rep["wire_force_observations"][0]["current_A"] = 99999.0
+
+    def _v4_include_self(rep):
+        rep["wire_force_observations"][0]["external_contributions"].append(
+            {"source_id": "wire_right", "status": "domain_error", "B_T": None}
+        )
+
+    def _v4_bad_mu0(rep):
+        rep["mu_0_T_m_per_A"] = 999.0
+
+    _check_v4_tamper("ext-failed", _v4_ext_failed)
+    _check_v4_tamper("bad-current", _v4_bad_current)
+    _check_v4_tamper("include-self", _v4_include_self)
+    _check_v4_tamper("bad-mu0", _v4_bad_mu0)
+
+    # --- P2-2 & P2-3: V3 magnetic_probes + electric_field tamper checks + stray native file ---
+    v3_dir = tmp_path / "v3"
+    v3_dir.mkdir()
+    (store_v3, root_v3), sids_v3 = _import_example(v3_dir, "examples/magnetic/velocity_selector.json", "v3-tamper")
+    obs_v3 = [
+        {"id": "ef", "type": "electric_field", "position_m": [0.0, 0.0, 0.0]},
+        {"id": "emf", "type": "electromagnetic_force", "position_m": [0.0, 0.0, 0.0],
+         "charge_C": 1e-6, "velocity_m_s": [4.0, 0.0, 0.0]},
+    ]
+    sum_v3, base_v3 = _run_static(v3_dir, store_v3, root_v3, sids_v3, obs_v3, "v3-base", "run-v3")
+    assert sum_v3["execution_complete"] is True
+
+    # Extra unexpected file in native/ for multi-packet run rejected.
+    stray = tmp_path / "v3-stray"
+    shutil.copytree(base_v3, stray)
+    (stray / "native/extra.json").write_bytes(encode({"bogus": True}))
+    _reseal_run(stray)
+    with pytest.raises(RevisionError, match="unexpected or missing"):
+        model_runs.inspect_run(stray)
+
+    def _check_v3_file_tamper(tag: str, rel_file: str, mutator):
+        tdir = tmp_path / f"v3-{tag}"
+        shutil.copytree(base_v3, tdir)
+        rep = decode((tdir / "native" / rel_file).read_bytes())
+        mutator(rep)
+        (tdir / "native" / rel_file).write_bytes(encode(rep))
+        _reseal_run(tdir)
+        with pytest.raises(RevisionError):
+            model_runs.inspect_run(tdir)
+
+    # V3 em_result.json tamper checks: mu_0, epsilon_0, magnetic contribution error, electric contribution error.
+    _check_v3_file_tamper("bad-mu0", "em_result.json", lambda r: r.__setitem__("mu_0_T_m_per_A", 999.0))
+    _check_v3_file_tamper("bad-eps0", "em_result.json", lambda r: r.__setitem__("epsilon_0_F_per_m", 999.0))
+
+    def _bad_mag_contrib(r):
+        r["probes"][0]["contributions"][0]["status"] = "domain_error"
+        r["probes"][0]["contributions"][0]["B_T"] = None
+
+    def _bad_elec_contrib(r):
+        r["electric_probes"][0]["contributions"][0]["status"] = "domain_error"
+        r["electric_probes"][0]["contributions"][0]["E_N_C"] = None
+
+    _check_v3_file_tamper("bad-mag-contrib", "em_result.json", _bad_mag_contrib)
+    _check_v3_file_tamper("bad-elec-contrib", "em_result.json", _bad_elec_contrib)
+
+    # electric_result.json tamper checks: scene_sha256, packet_sha256, constants_SI, result kind, version.
+    _check_v3_file_tamper("bad-scene-sha", "electric_result.json", lambda r: r.__setitem__("scene_sha256", "0" * 64))
+    _check_v3_file_tamper("bad-pkt-sha", "electric_result.json", lambda r: r.__setitem__("packet_sha256", "f" * 64))
+    _check_v3_file_tamper("bad-consts", "electric_result.json", lambda r: r.__setitem__("constants_SI", {"G": 0.0, "epsilon_0": 999.0}))
+    _check_v3_file_tamper("bad-row-kind", "electric_result.json", lambda r: r["results"][0].__setitem__("kind", "gravity"))
+    _check_v3_file_tamper("bad-ver", "electric_result.json", lambda r: r.__setitem__("observation_result_version", 2))

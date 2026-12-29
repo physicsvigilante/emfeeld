@@ -30,8 +30,8 @@ Extends the existing immutable named-model workflow (`emfeeld.model_revisions`, 
 
 ## Comparison & Integrity Semantics
 
-- `inspect_run` verifies `integrity.json`, exact input hashes, re-lowered `native/packet.json` and `mapping.json`, `report.input_sha256 == sha256(native/packet.json)`, and (for `lorentz_motion`) exact correspondence between `native/observations.json` and `native/result.json`.
-- For `lorentz_motion`, `mapping.json` records group-qualified native indices (`sources.magnetic_sources`, `sources.electric_sources`) alongside `revision_source_order` and `particles`.
+- `inspect_run` verifies `integrity.json`, exact input hashes, exact `native/` file inventory, re-lowered `mapping.json` and native packet files (`native/packet.json` for single-packet runs, or `native/{em,magnetic,wire,electric}_packet.json` for multi-packet static magnetic/EM runs), exact `input_sha256`/constant/contribution/status bindings on every native result file, and exact correspondence between `native/observations.json` and the native result files (for V2/V3/V4 static magnetic/EM runs and `lorentz_motion`).
+- For `lorentz_motion` and `static_electromagnetic_field`, `mapping.json` records group-qualified native indices (`sources.magnetic_sources`, `sources.electric_sources`) alongside `revision_source_order` and `particles`.
 - `compare_runs` requires the same root model lineage, identical `kind`, and identical `investigation.observations`. Differences are signed `variant_minus_baseline` (`right - left`). Unavailable/error statuses and mismatched sample times are preserved explicitly and never coerced to zero.
 - When structural edits alter an electric potential reference (`uniform.origin_m` or `line.reference_radius_m`) between two `lorentz_motion` scenarios, gauge-invariant observables (`position`, `velocity`, `speed`, `kinetic_energy`) continue to compare normally while gauge-dependent `potential_energy` and `total_energy` rows are marked `incompatible_potential_gauge` rather than subtracted.
 - Global partial status is preserved when any probe fails, any trajectory fails, or any trajectory exceeds `analysis.checks.max_normalized_energy_drift`.
