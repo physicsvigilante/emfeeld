@@ -357,7 +357,7 @@ def get_capabilities() -> dict:
                 'import_version': 1,
                 'analysis_modes': ['trajectory'],
                 'observations': ['trajectory_sample (position, velocity, speed, kinetic_energy, potential_energy, total_energy)'],
-                'revisions': 'V1 property edits (magnetic sources, electric sources without uniform origin_m gauge shift, particle mass_kg/charge_C/position_m/velocity_m_s), V2 add_source/remove_source/add_particle/remove_particle, V3 atomic edits',
+                'revisions': 'V1 property edits (magnetic sources, electric sources without uniform origin_m or line reference_radius_m gauge shifts, particle mass_kg/charge_C/position_m/velocity_m_s), V2 add_source/remove_source/add_particle/remove_particle, V3 atomic edits',
                 'sweeps': _admitted_sweep_properties('lorentz_motion'),
                 'recorded_preview': True,
             },

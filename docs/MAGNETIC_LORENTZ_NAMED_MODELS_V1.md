@@ -33,10 +33,15 @@ Extends the existing immutable named-model workflow (`emfeeld.model_revisions`, 
 - When structural edits alter an electric potential reference (`uniform.origin_m` or `line.reference_radius_m`) between two `lorentz_motion` scenarios, gauge-invariant observables (`position`, `velocity`, `speed`, `kinetic_energy`) continue to compare normally while gauge-dependent `potential_energy` and `total_energy` rows are marked `incompatible_potential_gauge` rather than subtracted.
 - Global partial status is preserved when any probe fails, any trajectory fails, or any trajectory exceeds `analysis.checks.max_normalized_energy_drift`.
 
+## Bounded Sweeps (V1)
+
+- Bounded one-property `sweeps` (`python -m emfeeld.sweeps run` / `inspect`) explicitly enforce `SUPPORTED_KINDS` and `allowed_property_edits` during preflight before creating output or mutating the model store: gauge-shifting properties (`uniform.origin_m`, `line.reference_radius_m`), wrong categories, and unsupported model kinds are refused cleanly at preflight.
+- Per-member physical rejections, bad probes, stale computed dependencies, trajectory/energy failures, and numerical comparison range errors are retained as `rejected`/`partial` members without altering the baseline or completed sibling members.
+- `inspect_sweep` binds `baseline/` and every accepted `member-XX/run/` to the exact captured `inputs/{investigation,analysis,presentation}.json` settings and verifies that every accepted member revision matches `model_revisions.derive(base_revision, proposal, parent)`.
+
 ## Scope Boundaries (Out of Scope for V1)
 
 - `model apply` (`emfeeld.model_cli.apply_revision`) remains bounded to V1 and V2 proposals across all supported kinds, matching the existing repository contract; use `model revise` + `model run` for V3 atomic proposals.
-
+- Multi-property sweeps and V2/V3 structural sweeps remain out of scope for `emfeeld.sweeps` (bounded to single-property V1 proposals).
 - `scenario_comparisons` and `scenario_ensembles` remain bounded to `electric` and `gravity` models in this slice.
-- Bounded one-property `sweeps` (`emfeeld.sweeps`) explicitly enforce `SUPPORTED_KINDS` and `allowed_property_edits` during preflight before creating output or mutating the model store: gauge-shifting properties (`uniform.origin_m`, `line.reference_radius_m`), wrong categories, and unsupported model kinds are refused cleanly at preflight; per-member physical rejections, bad probes, stale computed dependencies, trajectory/energy failures, and numerical comparison range errors are retained as `rejected`/`partial` members without altering the baseline or completed sibling members.
 - `static_magnetic_field` `model_version` 2/3/4 (force observations, wire forces, mixed static EM) and dedicated conductor-domain image solvers (`grounded_conducting_plane`, `conducting_sphere`, `conducting_cavity`) remain standalone commands.

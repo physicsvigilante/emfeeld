@@ -10,6 +10,7 @@ from __future__ import annotations
 from copy import deepcopy
 import math
 from pathlib import Path
+import shutil
 
 import numpy as np
 import pytest
@@ -663,15 +664,15 @@ def test_unfamiliar_mixed_lorentz_wire_loop_electric_sweep_preserves_independent
         assert np.linalg.norm(by_id["q_pos"]["difference"]) > 1e-8
 
 
-def test_f14_unsupported_kind_rejected_at_preflight_and_inspect(tmp_path):
-    """Unsupported parent model kinds must be refused before any output or store mutation."""
+def test_f14_unsupported_kind_rejected_at_preflight_and_inspect(tmp_path, monkeypatch):
+    """Unsupported parent kinds and tampered forbidden categories fail preflight and inspect_sweep."""
     doc = {
         "model_version": 1,
         "kind": "static_magnetic_field",
         "sources": [{"id": "b0", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 1.0]}],
         "probes": [{"id": "p0", "position_m": [0.0, 0.0, 0.0]}],
     }
-    store, ref, _ = _setup_magnetic_sweep_fixture(tmp_path, doc, doc["probes"])
+    store, ref, base_dir = _setup_magnetic_sweep_fixture(tmp_path, doc, doc["probes"])
     parent, _ = store.read(ref)
     fake_parent = deepcopy(parent)
     fake_parent["kind"] = "grounded_conducting_plane"
@@ -691,6 +692,36 @@ def test_f14_unsupported_kind_rejected_at_preflight_and_inspect(tmp_path):
     with pytest.raises(RevisionError, match="not qualified for model kind") as exc_info:
         sweeps.validate_spec(spec, fake_parent)
     assert exc_info.value.code == "unsupported_kind"
+
+    # Run a valid sweep, then verify inspect_sweep rejects both a tampered forbidden category
+    # in inputs/sweep.json and an unsupported parent kind returned by baseline inspection.
+    report = _run(tmp_path, store, base_dir, spec, name="sweep-valid")
+    assert report["status"] == "complete"
+    out = tmp_path / "sweep-valid"
+
+    tampered_cat_dir = tmp_path / "sweep-tampered-cat"
+    shutil.copytree(out, tampered_cat_dir)
+    bad_captured = decode((tampered_cat_dir / "inputs/sweep.json").read_bytes())
+    bad_captured["category"] = "component_property"
+    (tampered_cat_dir / "inputs/sweep.json").write_bytes(encode(bad_captured))
+    (tampered_cat_dir / "integrity.json").write_bytes(encode({"files": sweeps._inventory(tampered_cat_dir)}))
+    with pytest.raises(RevisionError) as exc_cat:
+        sweeps.inspect_sweep(tampered_cat_dir)
+    assert exc_cat.value.code == "unsupported_change"
+
+    orig_inspect = model_runs.inspect_run
+
+    def fake_inspect(path, *, expected_reference=None):
+        run, rev, summary, rep = orig_inspect(path, expected_reference=expected_reference)
+        if Path(path) == out / "baseline":
+            rev = deepcopy(rev)
+            rev["kind"] = "grounded_conducting_plane"
+        return run, rev, summary, rep
+
+    monkeypatch.setattr(model_runs, "inspect_run", fake_inspect)
+    with pytest.raises(RevisionError) as exc_kind:
+        sweeps.inspect_sweep(out)
+    assert exc_kind.value.code == "unsupported_kind"
 
 
 def test_preflight_rejects_gauge_properties_and_wrong_categories_without_mutation(tmp_path):
@@ -1068,6 +1099,450 @@ def test_capabilities_sweep_surface_is_implementation_bound_and_matches_runtime(
                 },
                 lor_parent,
             )
+
+    # Bidirectional converse check: every non-advertised (entity, category, property) is refused.
+    all_categories = ("component_property", "external_input", "initial_condition", "structural_change")
+    for parent_doc, ref_doc, advertised_by_id in (
+        (
+            mag_parent,
+            mag_ref,
+            {
+                mag_id_by_type[stype]: {
+                    (cat, prop) for cat, props in cat_map.items() for prop in props
+                }
+                for stype, cat_map in nm["static_magnetic_field"]["sweeps"]["source"].items()
+            },
+        ),
+        (
+            lor_parent,
+            lor_ref,
+            {
+                **{
+                    lor_mag_by_type[stype]: {
+                        (cat, prop) for cat, props in cat_map.items() for prop in props
+                    }
+                    for stype, cat_map in lor_sweeps["magnetic_source"].items()
+                },
+                **{
+                    lor_elec_by_type[stype]: {
+                        (cat, prop) for cat, props in cat_map.items() for prop in props
+                    }
+                    for stype, cat_map in lor_sweeps["electric_source"].items()
+                },
+                "ion": {
+                    (cat, prop) for cat, props in lor_sweeps["particle"].items() for prop in props
+                },
+            },
+        ),
+    ):
+        for eid, entity in parent_doc["entities"].items():
+            admitted_pairs = advertised_by_id[eid]
+            for prop, actual in entity["properties"].items():
+                new_val = (
+                    [x + 1.0 for x in actual]
+                    if isinstance(actual, list)
+                    else (actual + 1.0 if type(actual) in (int, float) else "other")
+                )
+                for category in all_categories:
+                    if (category, prop) in admitted_pairs:
+                        continue
+                    with pytest.raises((RevisionError, ValueError)):
+                        sweeps.validate_spec(
+                            {
+                                "sweep_version": 1,
+                                "id": "cap-neg",
+                                "parent": ref_doc,
+                                "target_id": eid,
+                                "expected_role": entity["role"],
+                                "category": category,
+                                "property": prop,
+                                "expected_value": actual,
+                                "values": [new_val],
+                                "scenario_intent": "illustrative_exploration",
+                                "provenance": _origin(),
+                            },
+                            parent_doc,
+                        )
+
+
+def test_lorentz_electric_field_sweep_and_energy_drift_failure_partial(tmp_path):
+    """End-to-end electric field_N_C sweep matches trochoid; tight drift threshold yields partial."""
+    doc = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [
+            {"id": "b_uni", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 1.0]}
+        ],
+        "electric_sources": [
+            {"id": "e_uni", "type": "uniform", "field_N_C": [0.0, 1.0, 0.0], "origin_m": [0.0, 0.0, 0.0]}
+        ],
+        "particles": [
+            {
+                "id": "ion",
+                "mass_kg": 1.0,
+                "charge_C": 1.0,
+                "position_m": [0.0, 0.0, 0.0],
+                "velocity_m_s": [1.0, 0.0, 0.0],
+            }
+        ],
+        "time": {"duration_s": 0.5, "samples": 11, "max_step_s": 0.05},
+    }
+    obs = [
+        {"id": "r_end", "type": "trajectory_sample", "particle_id": "ion", "quantity": "position", "sample_index": 10},
+        {"id": "te_end", "type": "trajectory_sample", "particle_id": "ion", "quantity": "total_energy", "sample_index": 10},
+    ]
+    ef_dir = tmp_path / "ef"
+    ef_dir.mkdir()
+    store, ref, base_dir = _setup_lorentz_sweep_fixture(ef_dir, doc, obs)
+    spec = {
+        "sweep_version": 1,
+        "id": "efield",
+        "parent": ref,
+        "target_id": "e_uni",
+        "expected_role": "source",
+        "category": "external_input",
+        "property": "field_N_C",
+        "expected_value": [0.0, 1.0, 0.0],
+        "values": [[0.0, 2.0, 0.0], [0.0, -1.0, 0.0]],
+        "scenario_intent": "teacher_hypothesis",
+        "provenance": _origin("Sweep uniform electric field inside crossed-field Lorentz motion"),
+    }
+    report = _run(tmp_path / "ef", store, base_dir, spec, name="sweep-ef")
+    assert report["status"] == "complete"
+    assert sweeps.inspect_sweep(tmp_path / "ef" / "sweep-ef") == report
+    base_pos, _ = _independent_crossed_field_state(1.0, 1.0, 1.0, 1.0, 1.0, 0.5)
+    for member in report["members"]:
+        ey = member["value"][1]
+        exp_pos, _ = _independent_crossed_field_state(1.0, 1.0, ey, 1.0, 1.0, 0.5)
+        cmp_doc = decode((tmp_path / "ef" / "sweep-ef" / member["comparison_path"]).read_bytes())
+        by_id = {row["id"]: row for row in cmp_doc["measurements"]}
+        np.testing.assert_allclose(by_id["r_end"]["variant"], exp_pos, rtol=1e-8, atol=1e-8)
+        np.testing.assert_allclose(by_id["r_end"]["difference"], exp_pos - base_pos, rtol=1e-8, atol=1e-8)
+        np.testing.assert_allclose(by_id["te_end"]["variant"], 0.5, rtol=1e-8, atol=1e-8)
+
+    # Energy-drift failure in a swept member: baseline is exact balanced selector (zero drift),
+    # while a swept large B_T with an ultra-tight drift limit triggers numerical_checks_passed=False.
+    drift_dir = tmp_path / "drift"
+    drift_dir.mkdir()
+    store_d, ref_d, base_d = _setup_lorentz_sweep_fixture(
+        drift_dir,
+        doc,
+        obs,
+        checks={
+            "position_atol_m": 1e-6,
+            "velocity_atol_m_s": 1e-6,
+            "rtol": 1e-4,
+            "max_normalized_energy_drift": 1e-12,
+        },
+    )
+    spec_d = {
+        "sweep_version": 1,
+        "id": "drift-fail",
+        "parent": ref_d,
+        "target_id": "b_uni",
+        "expected_role": "source",
+        "category": "external_input",
+        "property": "B_T",
+        "expected_value": [0.0, 0.0, 1.0],
+        "values": [[0.0, 0.0, 20.0]],
+        "scenario_intent": "illustrative_exploration",
+        "provenance": _origin("Trigger Lorentz energy-drift check failure on swept member"),
+    }
+    rep_d = _run(drift_dir, store_d, base_d, spec_d, name="sweep-drift")
+    assert rep_d["status"] == "partial"
+    assert rep_d["members"][0]["decision"] == "accepted"
+    assert rep_d["members"][0]["status"] == "partial"
+    assert "comparison_path" not in rep_d["members"][0]
+    child_sum = decode((drift_dir / "sweep-drift" / rep_d["members"][0]["run_path"] / "summary.json").read_bytes())
+    assert child_sum["numerical_checks_passed"] is False
+    assert sweeps.inspect_sweep(drift_dir / "sweep-drift") == rep_d
+
+
+def test_r2_inspect_sweep_blocks_rebound_swapped_substituted_and_forged_members(tmp_path):
+    """Regressions for Round 1 P2-1 (Witness A/B), P2-2 (Witness C1/K2), and P3-1 (Witness F/K1)."""
+    def _reseal(root: Path):
+        (root / "integrity.json").write_bytes(encode({"files": sweeps._inventory(root)}))
+
+    # --- Magnetic fixture for Witnesses A, B, C1 ---
+    mag_dir = tmp_path / "mag"
+    mag_dir.mkdir()
+    probes_orig = [{"id": "p0", "position_m": [2.0, 0.0, 0.0]}]
+    doc_mag = {
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {
+                "id": "wire_z",
+                "type": "infinite_straight_wire",
+                "origin_m": [0.0, 0.0, 0.0],
+                "axis_direction": [0.0, 0.0, 1.0],
+                "current_A": 1.0,
+            }
+        ],
+        "probes": probes_orig,
+    }
+    store_m, ref_m, base_m = _setup_magnetic_sweep_fixture(mag_dir, doc_mag, probes_orig)
+    spec_m = {
+        "sweep_version": 1,
+        "id": "bind-mag",
+        "parent": ref_m,
+        "target_id": "wire_z",
+        "expected_role": "source",
+        "category": "component_property",
+        "property": "current_A",
+        "expected_value": 1.0,
+        "values": [2.0, 3.0],
+        "scenario_intent": "teacher_hypothesis",
+        "provenance": _origin("Inspect binding regressions"),
+    }
+    rep_m = _run(mag_dir, store_m, base_m, spec_m, name="sweep-mag")
+    assert rep_m["status"] == "complete"
+    orig_mag_sweep = mag_dir / "sweep-mag"
+
+    # Witness A: re-bind member-01 to baseline (zero delta) and re-seal.
+    wit_a = tmp_path / "wit-a"
+    shutil.copytree(orig_mag_sweep, wit_a)
+    dec_a = decode((wit_a / "member-01/decision.json").read_bytes())
+    dec_a["reference"] = rep_m["parent"]
+    (wit_a / "member-01/decision.json").write_bytes(encode(dec_a))
+    (wit_a / "member-01/reference.json").write_bytes(encode(rep_m["parent"]))
+    zero_cmp = model_runs.compare_runs(wit_a / "baseline", wit_a / "baseline")
+    (wit_a / "member-01/comparison.json").write_bytes(encode(zero_cmp))
+    sum_a = decode((wit_a / "summary.json").read_bytes())
+    sum_a["members"][0]["reference"] = rep_m["parent"]
+    sum_a["members"][0]["run_path"] = "baseline"
+    (wit_a / "summary.json").write_bytes(encode(sum_a))
+    _reseal(wit_a)
+    with pytest.raises(RevisionError, match="disagrees with derived revision|must bind"):
+        sweeps.inspect_sweep(wit_a)
+
+    # Witness B: swap member-01 and member-02 references, run_paths, and comparisons and re-seal.
+    wit_b = tmp_path / "wit-b"
+    shutil.copytree(orig_mag_sweep, wit_b)
+    d1 = decode((wit_b / "member-01/decision.json").read_bytes())
+    d2 = decode((wit_b / "member-02/decision.json").read_bytes())
+    d1["reference"], d2["reference"] = d2["reference"], d1["reference"]
+    (wit_b / "member-01/decision.json").write_bytes(encode(d1))
+    (wit_b / "member-02/decision.json").write_bytes(encode(d2))
+    (wit_b / "member-01/reference.json").write_bytes(encode(d1["reference"]))
+    (wit_b / "member-02/reference.json").write_bytes(encode(d2["reference"]))
+    sum_b = decode((wit_b / "summary.json").read_bytes())
+    sum_b["members"][0]["reference"], sum_b["members"][1]["reference"] = (
+        sum_b["members"][1]["reference"],
+        sum_b["members"][0]["reference"],
+    )
+    sum_b["members"][0]["run_path"], sum_b["members"][1]["run_path"] = (
+        sum_b["members"][1]["run_path"],
+        sum_b["members"][0]["run_path"],
+    )
+    sum_b["members"][0]["comparison_path"], sum_b["members"][1]["comparison_path"] = (
+        sum_b["members"][1]["comparison_path"],
+        sum_b["members"][0]["comparison_path"],
+    )
+    (wit_b / "summary.json").write_bytes(encode(sum_b))
+    _reseal(wit_b)
+    with pytest.raises(RevisionError, match="disagrees with derived revision|must bind"):
+        sweeps.inspect_sweep(wit_b)
+
+    # Witness C1: substitute probe [99, 0, 0] runs while inputs/investigation.json claims [2, 0, 0].
+    wit_c1 = tmp_path / "wit-c1"
+    shutil.copytree(orig_mag_sweep, wit_c1)
+    alt_inv = _write(
+        tmp_path / "alt-inv.json",
+        {
+            "investigation_version": 1,
+            "id": "mag-inv",
+            "model_id": ref_m["model_id"],
+            "observations": [{"id": "p0", "type": "magnetic_field", "position_m": [99.0, 0.0, 0.0]}],
+        },
+    )
+    alt_runs = tmp_path / "alt-mag-runs"
+    alt_runs.mkdir()
+    model_runs.execute(
+        store_m.path,
+        wit_c1 / "parent.reference.json",
+        alt_inv,
+        wit_c1 / "inputs/analysis.json",
+        wit_c1 / "inputs/presentation.json",
+        alt_runs / "baseline",
+        run_id=sweeps._member_id("bind-mag", 0),
+    )
+    shutil.rmtree(wit_c1 / "baseline")
+    shutil.copytree(alt_runs / "baseline", wit_c1 / "baseline")
+    for idx in (1, 2):
+        mdir = wit_c1 / f"member-{idx:02d}"
+        alt_child = alt_runs / f"member-{idx:02d}"
+        model_runs.execute(
+            store_m.path,
+            mdir / "reference.json",
+            alt_inv,
+            wit_c1 / "inputs/analysis.json",
+            wit_c1 / "inputs/presentation.json",
+            alt_child,
+            run_id=sweeps._member_id("bind-mag", idx),
+        )
+        shutil.rmtree(mdir / "run")
+        shutil.copytree(alt_child, mdir / "run")
+        (mdir / "comparison.json").write_bytes(encode(model_runs.compare_runs(wit_c1 / "baseline", mdir / "run")))
+    _reseal(wit_c1)
+    with pytest.raises(RevisionError, match="disagrees with captured sweep inputs"):
+        sweeps.inspect_sweep(wit_c1)
+
+    # --- Lorentz fixture for Witness K2 (substituted analysis settings) ---
+    lor_dir = tmp_path / "lor"
+    lor_dir.mkdir()
+    doc_lor = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [{"id": "b_uni", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 1.0]}],
+        "electric_sources": [],
+        "particles": [
+            {"id": "ion", "mass_kg": 1.0, "charge_C": 1.0, "position_m": [0.0, 0.0, 0.0], "velocity_m_s": [1.0, 0.0, 0.0]}
+        ],
+        "time": {"duration_s": 0.5, "samples": 5},
+    }
+    obs_lor = [{"id": "r_end", "type": "trajectory_sample", "particle_id": "ion", "quantity": "position", "sample_index": 4}]
+    store_l, ref_l, base_l = _setup_lorentz_sweep_fixture(lor_dir, doc_lor, obs_lor)
+    spec_l = {
+        "sweep_version": 1,
+        "id": "bind-lor",
+        "parent": ref_l,
+        "target_id": "b_uni",
+        "expected_role": "source",
+        "category": "external_input",
+        "property": "B_T",
+        "expected_value": [0.0, 0.0, 1.0],
+        "values": [[0.0, 0.0, 2.0]],
+        "scenario_intent": "teacher_hypothesis",
+        "provenance": _origin("Inspect Lorentz analysis binding regression"),
+    }
+    rep_l = _run(lor_dir, store_l, base_l, spec_l, name="sweep-lor")
+    assert rep_l["status"] == "complete"
+    wit_k2 = tmp_path / "wit-k2"
+    shutil.copytree(lor_dir / "sweep-lor", wit_k2)
+    loose_ana = _write(
+        tmp_path / "loose-ana.json",
+        {
+            "analysis_version": 1,
+            "id": "lor-ana",
+            "mode": "trajectory",
+            "duration_s": 0.01,
+            "samples": 5,
+            "checks": {
+                "position_atol_m": 1e-2,
+                "velocity_atol_m_s": 1e-2,
+                "rtol": 1e-2,
+                "max_normalized_energy_drift": 1e2,
+            },
+        },
+    )
+    alt_l = tmp_path / "alt-lor-runs"
+    alt_l.mkdir()
+    model_runs.execute(
+        store_l.path,
+        wit_k2 / "parent.reference.json",
+        wit_k2 / "inputs/investigation.json",
+        loose_ana,
+        wit_k2 / "inputs/presentation.json",
+        alt_l / "baseline",
+        run_id=sweeps._member_id("bind-lor", 0),
+    )
+    model_runs.execute(
+        store_l.path,
+        wit_k2 / "member-01/reference.json",
+        wit_k2 / "inputs/investigation.json",
+        loose_ana,
+        wit_k2 / "inputs/presentation.json",
+        alt_l / "member-01",
+        run_id=sweeps._member_id("bind-lor", 1),
+    )
+    shutil.rmtree(wit_k2 / "baseline")
+    shutil.copytree(alt_l / "baseline", wit_k2 / "baseline")
+    shutil.rmtree(wit_k2 / "member-01/run")
+    shutil.copytree(alt_l / "member-01", wit_k2 / "member-01/run")
+    (wit_k2 / "member-01/comparison.json").write_bytes(
+        encode(model_runs.compare_runs(wit_k2 / "baseline", wit_k2 / "member-01/run"))
+    )
+    _reseal(wit_k2)
+    with pytest.raises(RevisionError, match="disagrees with captured sweep inputs"):
+        sweeps.inspect_sweep(wit_k2)
+
+    # --- Witness F: forged decision status "bogus" on a rejected member ---
+    rej_dir = tmp_path / "rej"
+    rej_dir.mkdir()
+    doc_rej = {
+        "model_version": 1,
+        "kind": "static_magnetic_field",
+        "sources": [
+            {"id": "loop_xy", "type": "circular_current_loop", "center_m": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "radius_m": 0.5, "current_A": 1.0}
+        ],
+        "probes": [{"id": "p0", "position_m": [2.0, 0.0, 0.0]}],
+    }
+    store_r, ref_r, base_r = _setup_magnetic_sweep_fixture(rej_dir, doc_rej, doc_rej["probes"])
+    rep_r = _run(
+        rej_dir,
+        store_r,
+        base_r,
+        {
+            "sweep_version": 1,
+            "id": "rej-forged",
+            "parent": ref_r,
+            "target_id": "loop_xy",
+            "expected_role": "source",
+            "category": "component_property",
+            "property": "radius_m",
+            "expected_value": 0.5,
+            "values": [0.0],
+            "scenario_intent": "teacher_hypothesis",
+            "provenance": _origin("Rejected member decision forgery test"),
+        },
+        name="sweep-rej",
+    )
+    assert rep_r["members"][0]["status"] == "rejected"
+    wit_f = tmp_path / "wit-f"
+    shutil.copytree(rej_dir / "sweep-rej", wit_f)
+    dec_f = decode((wit_f / "member-01/decision.json").read_bytes())
+    dec_f["status"] = "bogus"
+    (wit_f / "member-01/decision.json").write_bytes(encode(dec_f))
+    sum_f = decode((wit_f / "summary.json").read_bytes())
+    sum_f["members"][0]["decision"] = "bogus"
+    (wit_f / "summary.json").write_bytes(encode(sum_f))
+    _reseal(wit_f)
+    with pytest.raises(RevisionError, match="inconsistent summary or decision"):
+        sweeps.inspect_sweep(wit_f)
+
+    # --- Witness K1: forged comparison_path on an incomplete member ---
+    inc_dir = tmp_path / "inc"
+    inc_dir.mkdir()
+    store_i, ref_i, base_i = _setup_magnetic_sweep_fixture(inc_dir, doc_mag, probes_orig)
+    rep_i = _run(
+        inc_dir,
+        store_i,
+        base_i,
+        {
+            "sweep_version": 1,
+            "id": "inc-cmp",
+            "parent": ref_i,
+            "target_id": "wire_z",
+            "expected_role": "source",
+            "category": "component_property",
+            "property": "origin_m",
+            "expected_value": [0.0, 0.0, 0.0],
+            "values": [[2.0, 0.0, 0.0]],
+            "scenario_intent": "teacher_hypothesis",
+            "provenance": _origin("Incomplete member comparison_path forgery test"),
+        },
+        name="sweep-inc",
+    )
+    assert rep_i["members"][0]["status"] == "partial"
+    wit_k1 = tmp_path / "wit-k1"
+    shutil.copytree(inc_dir / "sweep-inc", wit_k1)
+    sum_k1 = decode((wit_k1 / "summary.json").read_bytes())
+    sum_k1["members"][0]["comparison_path"] = "nonexistent.json"
+    (wit_k1 / "summary.json").write_bytes(encode(sum_k1))
+    _reseal(wit_k1)
+    with pytest.raises(RevisionError, match="no comparison"):
+        sweeps.inspect_sweep(wit_k1)
 
 
 def test_sweeps_cli_exit_codes_for_magnetic_and_lorentz(tmp_path, capsys):
