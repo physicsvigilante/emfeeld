@@ -14,10 +14,13 @@ import sys
 from . import model_runs
 from .output_safety import protect_saved_evidence
 from .model_cli import _settings
-from .model_revisions import (INTENTS, ModelStore, RevisionError, check_reference,
-                              decode, encode, exact_keys, identifier, put, sha256)
+from .model_revisions import (INTENTS, ModelStore, RevisionError, allowed_property_edits,
+                              check_reference, decode, derive, encode, exact_keys,
+                              identifier, identity, put, sha256)
 
 LIMIT = 8
+SUPPORTED_KINDS = ('electric', 'gravity', 'static_magnetic_field', 'lorentz_motion')
+_CAPTURED_SETTINGS = ('investigation.json', 'analysis.json', 'presentation.json')
 
 
 def _inventory(folder: Path):
@@ -54,12 +57,24 @@ def validate_spec(spec, parent):
     for key in ('reason', 'evidence'):
         if not isinstance(spec['provenance'][key], str) or not spec['provenance'][key].strip():
             raise ValueError('sweep provenance requires a nonempty reason and evidence')
+    if parent.get('kind') not in SUPPORTED_KINDS:
+        raise RevisionError('unsupported_kind',
+                            f"sweeps are not qualified for model kind: {parent.get('kind')}")
     row = parent['entities'].get(spec['target_id'])
     if row is None or row['role'] != spec['expected_role']:
         raise RevisionError('wrong_role', 'sweep target must be a pre-existing physical ID with the asserted role')
     field = spec['property']
     if not isinstance(field, str) or field not in row['properties']:
         raise RevisionError('unknown_property', 'sweep property must exist in the pinned parent')
+    allowed = allowed_property_edits(
+        parent['kind'],
+        row['role'],
+        row['properties'].get('type') if row['role'] == 'source' else None,
+    )
+    category = spec['category']
+    if not isinstance(category, str) or category not in allowed or field not in allowed[category]:
+        raise RevisionError('unsupported_change',
+                            'sweep property/category is not qualified for this role/type/domain')
     actual = row['properties'][field]
     if not _same_value(actual, spec['expected_value']):
         raise RevisionError('old_value_mismatch', 'expected sweep baseline value does not match the pinned parent')
@@ -188,9 +203,10 @@ def run_sweep(spec_path, *, store_path, using, output):
                     # turn a fulfilled native run into a fulfilled investigation.
                     admitted = ('variant_minus_baseline',
                                 'separate_event_states_not_equal_times')
-                    if ([m.get('id') for m in measurements] != requested_ids or
-                            any(m.get('comparison') not in admitted
-                                for m in measurements)):
+                    if (comparison.get('status') != 'complete'
+                            or [m.get('id') for m in measurements] != requested_ids
+                            or any(m.get('comparison') not in admitted
+                                   for m in measurements)):
                         row['status'] = 'partial'
                         row['reason'] = 'native comparison unavailable for at least one observation'
             report['members'].append(row)
@@ -260,10 +276,24 @@ def inspect_sweep(output):
             raise RevisionError('sweep_integrity', f'sweep summary {key} disagrees with captured sweep input')
     inv = decode((output/'inputs/investigation.json').read_bytes())
     requested_ids = [obs['id'] for obs in inv['observations']]
+    captured_settings = {name: (output/'inputs'/name).read_bytes() for name in _CAPTURED_SETTINGS}
+    if decode((output/'parent.reference.json').read_bytes()) != report['parent']:
+        raise RevisionError('sweep_integrity', 'captured parent.reference.json disagrees with sweep summary')
+
+    def _verify_run_settings(run_dir: Path, label: str) -> None:
+        for name, expected_bytes in captured_settings.items():
+            if (run_dir / name).read_bytes() != expected_bytes:
+                raise RevisionError('sweep_integrity', f'{label} {name} disagrees with captured sweep inputs')
+
     # Failed/rejected native baselines have sealed evidence too. Inspect them
     # without claiming their calculations succeeded.
-    _, _, base_summary, _ = model_runs.inspect_run(output/'baseline', expected_reference=report['parent'])
-    if (report.get('baseline', {}).get('status') != base_summary['status']
+    base_dir = output / 'baseline'
+    base_run, base_revision, base_summary, _ = model_runs.inspect_run(base_dir, expected_reference=report['parent'])
+    _verify_run_settings(base_dir, 'baseline')
+    validate_spec(spec, base_revision)
+    if (base_run.get('run_id') != _member_id(spec['id'], 0)
+            or report.get('baseline', {}).get('path') != 'baseline'
+            or report.get('baseline', {}).get('status') != base_summary['status']
             or report.get('baseline', {}).get('reference') != report['parent']):
         raise RevisionError('sweep_integrity', 'sweep baseline summary disagrees with inspected baseline run')
     members = report.get('members')
@@ -278,7 +308,8 @@ def inspect_sweep(output):
             raise RevisionError('sweep_integrity', f'member {i} identity or value disagrees with sweep spec')
         if not base_summary['execution_complete']:
             if (member.get('decision') != 'not_attempted' or member.get('status') != 'not_run'
-                    or member.get('reference') is not None):
+                    or member.get('reference') is not None
+                    or 'run_path' in member or 'comparison_path' in member):
                 raise RevisionError('sweep_integrity', f'member {i} status disagrees with incomplete baseline')
             continue
         member_dir = output / f'member-{i:02d}'
@@ -301,36 +332,56 @@ def inspect_sweep(output):
                 or member.get('decision') != decision.get('status')
                 or member.get('reference') != decision.get('reference')):
             raise RevisionError('sweep_integrity', f'member {i} proposal/decision disagrees with retained files')
-        if decision['status'] != 'accepted':
-            if member.get('status') != 'rejected':
-                raise RevisionError('sweep_integrity', f'rejected member {i} has inconsistent summary status')
+        if decision.get('status') != 'accepted':
+            if (decision.get('status') != 'rejected'
+                    or decision.get('reference') is not None
+                    or member.get('status') != 'rejected'
+                    or 'run_path' in member or 'comparison_path' in member):
+                raise RevisionError('sweep_integrity', f'rejected member {i} has inconsistent summary or decision')
             continue
+        try:
+            expected_child = derive(base_revision, proposal, report['parent'])
+        except (RevisionError, ValueError) as exc:
+            raise RevisionError('sweep_integrity', f'accepted member {i} proposal does not derive a valid revision: {exc}') from exc
+        expected_ref = identity(expected_child, encode(expected_child))
+        if (decision.get('reference') != expected_ref
+                or decode((member_dir / 'reference.json').read_bytes()) != expected_ref):
+            raise RevisionError('sweep_integrity', f'accepted member {i} reference disagrees with derived revision')
         if not member.get('run_path'):
             raise RevisionError('sweep_integrity', f'accepted member {i} is missing run_path')
         child_dir = _captured_path(output, member['run_path'])
-        _, _, child_summary, _ = model_runs.inspect_run(child_dir, expected_reference=decision['reference'])
+        if child_dir.resolve() != (member_dir / 'run').resolve():
+            raise RevisionError('sweep_integrity', f'accepted member {i} run_path must bind to member-{i:02d}/run')
+        child_run, child_revision, child_summary, _ = model_runs.inspect_run(child_dir, expected_reference=expected_ref)
+        _verify_run_settings(child_dir, f'member {i}')
+        if child_run.get('run_id') != ident or not _exact_json_equal(child_revision, expected_child):
+            raise RevisionError('sweep_integrity', f'accepted member {i} run disagrees with derived revision')
         if (member.get('request_statuses') != child_summary.get('request_statuses', {})
                 or member.get('unfulfilled_requests') != child_summary.get('unfulfilled_requests', {})):
             raise RevisionError('sweep_integrity', f'member {i} request statuses disagree with inspected run')
         if child_summary['execution_complete']:
             if not member.get('comparison_path'):
                 raise RevisionError('sweep_integrity', f'complete member {i} is missing comparison_path')
-            saved_cmp = decode(_captured_path(output, member['comparison_path']).read_bytes())
-            expected_cmp = model_runs.compare_runs(output/'baseline', child_dir)
+            cmp_path = _captured_path(output, member['comparison_path'])
+            if cmp_path.resolve() != (member_dir / 'comparison.json').resolve():
+                raise RevisionError('sweep_integrity', f'complete member {i} comparison_path must bind to member-{i:02d}/comparison.json')
+            saved_cmp = decode(cmp_path.read_bytes())
+            expected_cmp = model_runs.compare_runs(base_dir, child_dir)
             if not _exact_json_equal(saved_cmp, expected_cmp):
                 raise RevisionError('sweep_integrity', f'member {i} saved comparison disagrees with inspected runs')
             measurements = expected_cmp['measurements']
             expected_status = (
                 'partial'
-                if ([m.get('id') for m in measurements] != requested_ids
+                if (expected_cmp.get('status') != 'complete'
+                    or [m.get('id') for m in measurements] != requested_ids
                     or any(m.get('comparison') not in admitted for m in measurements))
                 else 'complete'
             )
             if member.get('status') != expected_status:
                 raise RevisionError('sweep_integrity', f'member {i} status disagrees with reconstructed comparison')
         else:
-            if member.get('status') != 'partial':
-                raise RevisionError('sweep_integrity', f'incomplete member {i} must have partial status')
+            if member.get('status') != 'partial' or 'comparison_path' in member:
+                raise RevisionError('sweep_integrity', f'incomplete member {i} must have partial status and no comparison')
     expected_overall = (
         'complete'
         if base_summary['execution_complete'] and all(m['status'] == 'complete' for m in members)

@@ -17,6 +17,10 @@ from .fields import KINDS
 from .scene import REGISTRY, SCENE_REQUIRED, SCENE_OPTIONAL, source_keys, source_from_dict
 from .observations import TYPES, ID_PATTERN
 from .magnetic_probes import SOURCE_TYPES as MAGNETIC_SOURCE_TYPES
+from .model_revisions import (LORENTZ_ELECTRIC_SOURCE_TYPES,
+                              MAGNETIC_SOURCE_TYPES as NAMED_MAGNETIC_SOURCE_TYPES,
+                              allowed_property_edits)
+from .sweeps import SUPPORTED_KINDS as SWEEP_SUPPORTED_KINDS
 from .trajectory_samples import QUANTITIES, SOLVER_SETTINGS
 from .plane_events import DIRECTIONS
 from .radial_events import DIRECTIONS as RADIAL_DIRECTIONS
@@ -175,6 +179,51 @@ def _event(typ):
     return result
 
 
+def _admitted_sweep_properties(kind: str) -> dict:
+    """Implementation-bound map of admitted single-property sweep categories/properties."""
+    def _filter(allowed: dict[str, set[str]], valid_keys: set[str]) -> dict[str, list[str]]:
+        return {
+            cat: sorted(props & valid_keys)
+            for cat, props in sorted(allowed.items())
+            if props & valid_keys
+        }
+
+    if kind == 'static_magnetic_field':
+        return {
+            'source': {
+                stype: _filter(
+                    allowed_property_edits(kind, 'source', stype),
+                    set(MAGNETIC_SOURCE_TYPES[stype][1]),
+                )
+                for stype in sorted(NAMED_MAGNETIC_SOURCE_TYPES)
+            }
+        }
+    if kind == 'lorentz_motion':
+        magnetic_sources = {
+            stype: _filter(
+                allowed_property_edits(kind, 'source', stype),
+                set(MAGNETIC_SOURCE_TYPES[stype][1]),
+            )
+            for stype in sorted(NAMED_MAGNETIC_SOURCE_TYPES)
+        }
+        electric_sources = {}
+        for stype in sorted(LORENTZ_ELECTRIC_SOURCE_TYPES):
+            req, opt = source_keys('electric', stype)
+            electric_sources[stype] = _filter(
+                allowed_property_edits(kind, 'source', stype),
+                (set(req) | set(opt)) - {'type'},
+            )
+        return {
+            'magnetic_source': magnetic_sources,
+            'electric_source': electric_sources,
+            'particle': _filter(
+                allowed_property_edits(kind, 'particle'),
+                {'mass_kg', 'charge_C', 'position_m', 'velocity_m_s'},
+            ),
+        }
+    raise ValueError(f'unsupported sweep capability summary kind: {kind}')
+
+
 def get_capabilities() -> dict:
     """Return a fresh, JSON-serializable discovery document. Never run a simulation."""
     source_types = (*REGISTRY, 'uniform')
@@ -291,6 +340,8 @@ def get_capabilities() -> dict:
                 'python -m emfeeld model apply PROPOSAL.json --store STORE --using SEALED_RUN --output DIR [--view|--render]',
                 'python -m emfeeld model compare LEFT_RUN RIGHT_RUN',
                 'python -m emfeeld model view SEALED_RUN [--sample-index N] [--output DIR]',
+                'python -m emfeeld.sweeps run SPEC.json --store STORE --using SEALED_RUN --output NEW_DIR',
+                'python -m emfeeld.sweeps inspect SWEEP_DIR',
             ],
             'supported_kinds': ['electric', 'gravity', 'static_magnetic_field', 'lorentz_motion'],
             'model_apply_proposals': 'bounded to proposal_version 1 and 2 across all supported kinds; use model revise + model run for proposal_version 3 atomic edits',
@@ -299,16 +350,19 @@ def get_capabilities() -> dict:
                 'analysis_modes': ['static'],
                 'observations': ['magnetic_field'],
                 'revisions': 'V1 property edits (current_A, radius_m, center_m, axis_direction, start_m, end_m, normal, B_T, wire origin_m), V2 add_source/remove_source, V3 atomic edits',
+                'sweeps': _admitted_sweep_properties('static_magnetic_field'),
                 'recorded_preview': False,
             },
             'lorentz_motion': {
                 'import_version': 1,
                 'analysis_modes': ['trajectory'],
                 'observations': ['trajectory_sample (position, velocity, speed, kinetic_energy, potential_energy, total_energy)'],
-                'revisions': 'V1 property edits (magnetic sources, electric sources without uniform origin_m gauge shift, particle mass_kg/charge_C/position_m/velocity_m_s), V2 add_source/remove_source/add_particle/remove_particle, V3 atomic edits',
+                'revisions': 'V1 property edits (magnetic sources, electric sources without uniform origin_m or line reference_radius_m gauge shifts, particle mass_kg/charge_C/position_m/velocity_m_s), V2 add_source/remove_source/add_particle/remove_particle, V3 atomic edits',
+                'sweeps': _admitted_sweep_properties('lorentz_motion'),
                 'recorded_preview': True,
             },
-            'sweeps_and_ensembles_kinds': ['electric', 'gravity'],
+            'sweep_kinds': list(SWEEP_SUPPORTED_KINDS),
+            'scenario_comparison_and_ensemble_kinds': ['electric', 'gravity'],
         },
         'packet': {'observation_schema_version': 1,
                    'required': ['observation_schema_version', 'scene', 'observations'], 'optional': ['notes'],

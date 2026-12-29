@@ -55,3 +55,11 @@ Stop after bounded implementation and this transfer set; report all outcomes sep
 ## Assessment of transfer evidence
 
 The initial E1/G1 implementations were tested before T1. T1 first passed against the first production freeze. A subsequent numeric-input hardening (reject nonfinite values before creating revisions) changed the shared implementation **after** T1 had been exposed. Accordingly, T1 replays against the final candidate are **regression evidence**, not an untouched held-out test of the final code. The hardening was motivated by an independent preflight audit, not a T1-specific failure; nevertheless, do not call T1 blind or untouched for the final revision. A future independent transfer claim requires a separately preselected and concealed fourth arrangement.
+
+## Qualified domain expansion (`static_magnetic_field` and `lorentz_motion`)
+
+`emfeeld.sweeps` explicitly enforces `SUPPORTED_KINDS = ("electric", "gravity", "static_magnetic_field", "lorentz_motion")` and delegates single-property/category eligibility to `model_revisions.allowed_property_edits` during preflight (`validate_spec`) and sweep inspection (`inspect_sweep`).
+
+- Unsupported parent model kinds, wrong edit categories, and forbidden potential-gauge properties (such as `origin_m` on electric `uniform` sources or `reference_radius_m` on electric `line` sources) are refused at preflight before creating an output directory or mutating the model store.
+- Per-member physical construction rejections (e.g., nonpositive mass/radius, zero-length wire segment, zero direction/normal vector), probe domain errors, stale computed dependencies, trajectory/energy failures, and comparison-level range or status failures (`comparison["status"] != "complete"`) are retained honestly as `rejected` or `partial` members without concealing global partial status or modifying the baseline or sibling members.
+- `python -m emfeeld capabilities` publishes the implementation-bound `sweep_kinds` and admitted magnetic/Lorentz sweep property maps directly from `sweeps.SUPPORTED_KINDS` and `model_revisions.allowed_property_edits`. `scenario_comparisons` and `scenario_ensembles` remain explicitly separated as `electric` and `gravity` only.
