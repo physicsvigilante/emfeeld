@@ -878,3 +878,380 @@ def test_explore_cli_validate_run_and_inspect(tmp_path, capsys):
     # Existing output -> exit 2
     rc_dup = cli.main(["explore", str(spec_file), "--output", str(out_dir)])
     assert rc_dup == 2
+
+
+def test_explore_r1_fixes_gauge_partial_variant_and_defaults_parity(tmp_path):
+    # P1-1: Gauge-incompatible variant comparison must downgrade variant + global status to 'partial' and CLI exit 1.
+    spec = {
+        "explore_version": 1,
+        "id": "gauge-var",
+        "title": "Gauge incompatible potential comparison",
+        "kind": "electric",
+        "provenance": _prov(),
+        "interpretation": _interp("Point charge plus uniform field potential gauge check"),
+        "model": {"sources": [{"id": "q1", "type": "point", "center_m": [0, 0, 0], "charge_C": 1e-9}]},
+        "observations": [{"id": "v1", "type": "potential", "position_m": [2, 0, 0]}],
+        "presentation": {"bounds_m": [-20.0, 20.0, -20.0, 20.0, -20.0, 20.0], "entity_order": ["q1"]},
+        "variants": [
+            {
+                "id": "add_uni",
+                "scenario_intent": "teacher_hypothesis",
+                "presentation": {"entity_order": ["q1", "u1"]},  # P2-5: inherits top-level [-20, 20]^3
+                "changes": [
+                    {
+                        "operation": "add_source",
+                        "category": "structural_change",
+                        "target_id": "u1",
+                        "expected_role": "source",
+                        "source": {"type": "uniform", "field_N_C": [1.0, 0.0, 0.0], "origin_m": [0.0, 0.0, 0.0]},
+                    }
+                ],
+            }
+        ],
+        "sweeps": [
+            {
+                "id": "sw_q",
+                "target_id": "q1",
+                "expected_role": "source",
+                "category": "component_property",
+                "property": "charge_C",
+                "values": [2e-9],
+                "scenario_intent": "teacher_hypothesis",
+            }
+        ],
+    }
+    val = explore.validate_explore(spec)
+    assert val["defaults_applied"].get("sweep_expected_values") == ["sw_q:q1.charge_C"]
+
+    spec_path = tmp_path / "gauge.json"
+    spec_path.write_bytes(encode(spec))
+    out = tmp_path / "gauge-out"
+    rc = cli.main(["explore", str(spec_path), "--output", str(out)])
+    assert rc == 1
+    rep = decode((out / "explore_report.json").read_bytes())
+    assert rep["status"] == "partial"
+    assert rep["variants"][0]["status"] == "partial"
+    assert rep["variants"][0]["comparison_status"] == "partial"
+    assert rep["variants"][0]["measurements"][0]["comparison"] == "incompatible_potential_gauge"
+    # P2-5: variant presentation inherited top-level bounds [-20, 20]^3, not default [-5, 5]^3
+    vpres = decode((out / "compiled/variants/add_uni_presentation.json").read_bytes())
+    assert vpres["bounds_m"] == [-20.0, 20.0, -20.0, 20.0, -20.0, 20.0]
+    # Nit 2: validate_explore and run_explore agree on defaults_applied
+    assert rep["defaults_applied"] == val["defaults_applied"]
+    assert explore.inspect_explore(out) == rep
+
+
+def test_explore_r1_fixes_conductor_preflight_and_provenance(tmp_path):
+    # P1-2: off-surface surface_probes and explicit null net_charge_C / net_conductor_charge_C
+    # must fail validate_explore and fail run_explore WITHOUT creating output directory.
+    bad_specs = [
+        {
+            "explore_version": 1,
+            "id": "bad-plane-sp",
+            "title": "Off-plane surface probe",
+            "kind": "grounded_conducting_plane",
+            "provenance": _prov(),
+            "interpretation": _interp(),
+            "model": {
+                "plane": {"origin_m": [0, 0, 0], "normal": [0, 0, 1]},
+                "free_charges": [{"id": "q1", "position_m": [0, 0, 1], "charge_C": 1e-6}],
+                "surface_probes": [{"id": "sp1", "position_m": [0, 0, 2]}],
+            },
+        },
+        {
+            "explore_version": 1,
+            "id": "bad-sphere-sp",
+            "title": "Off-sphere surface probe",
+            "kind": "conducting_sphere",
+            "provenance": _prov(),
+            "interpretation": _interp(),
+            "model": {
+                "sphere": {"center_m": [0, 0, 0], "radius_m": 1.0, "boundary": "grounded"},
+                "free_charges": [{"id": "q1", "position_m": [3, 0, 0], "charge_C": 1e-6}],
+                "surface_probes": [{"id": "sp1", "position_m": [2, 0, 0]}],
+            },
+        },
+        {
+            "explore_version": 1,
+            "id": "bad-sphere-null",
+            "title": "Grounded sphere with explicit null net_charge_C",
+            "kind": "conducting_sphere",
+            "provenance": _prov(),
+            "interpretation": _interp(),
+            "model": {
+                "sphere": {"center_m": [0, 0, 0], "radius_m": 1.0, "boundary": "grounded", "net_charge_C": None},
+                "free_charges": [{"id": "q1", "position_m": [3, 0, 0], "charge_C": 1e-6}],
+                "probes": [{"id": "p1", "position_m": [2, 0, 0]}],
+            },
+        },
+        {
+            "explore_version": 1,
+            "id": "bad-cavity-sp",
+            "title": "Off-cavity inner surface probe",
+            "kind": "conducting_cavity",
+            "provenance": _prov(),
+            "interpretation": _interp(),
+            "model": {
+                "cavity": {"center_m": [0, 0, 0], "inner_radius_m": 1.0, "outer_radius_m": 2.0, "boundary": "grounded"},
+                "free_charges": [{"id": "q1", "position_m": [0.4, 0, 0], "charge_C": 1e-6}],
+                "surface_probes": [{"id": "sp1", "surface": "inner", "position_m": [0.5, 0, 0]}],
+            },
+        },
+        {
+            "explore_version": 1,
+            "id": "bad-cavity-null",
+            "title": "Neutral cavity with explicit null net_conductor_charge_C",
+            "kind": "conducting_cavity",
+            "provenance": _prov(),
+            "interpretation": _interp(),
+            "model": {
+                "cavity": {
+                    "center_m": [0, 0, 0],
+                    "inner_radius_m": 1.0,
+                    "outer_radius_m": 2.0,
+                    "boundary": "isolated_neutral",
+                    "net_conductor_charge_C": None,
+                },
+                "free_charges": [{"id": "q1", "position_m": [0.4, 0, 0], "charge_C": 1e-6}],
+                "probes": [{"id": "p1", "position_m": [3, 0, 0]}],
+            },
+        },
+    ]
+    for idx, bspec in enumerate(bad_specs):
+        with pytest.raises(ValueError):
+            explore.validate_explore(bspec)
+        out = tmp_path / f"no-dir-{idx}"
+        with pytest.raises(ValueError):
+            explore.run_explore(bspec, out)
+        assert not out.exists()
+
+    # P2-4: Conductor specs must reject unknown / computed_result top-level provenance
+    for bad_origin in ("unknown", "computed_result"):
+        cond = {
+            "explore_version": 1,
+            "id": "bad-prov",
+            "title": "Bad conductor provenance",
+            "kind": "grounded_conducting_plane",
+            "provenance": _prov(origin=bad_origin),
+            "interpretation": _interp(),
+            "model": {
+                "plane": {"origin_m": [0, 0, 0], "normal": [0, 0, 1]},
+                "free_charges": [{"id": "q1", "position_m": [0, 0, 1], "charge_C": 1e-6}],
+                "probes": [{"id": "p1", "position_m": [0, 0, 2]}],
+            },
+        }
+        with pytest.raises(ValueError, match="explicit literal origin"):
+            explore.validate_explore(cond)
+
+
+def test_explore_r1_fixes_blocked_spec_validates_analysis_and_observations():
+    # P2-6: Blocked specs must still strictly validate analysis fields & observations.
+    bad_lorentz = {
+        "explore_version": 1,
+        "id": "bad-blocked-lor",
+        "title": "Blocked Lorentz with negative max_step_s",
+        "kind": "lorentz_motion",
+        "provenance": _prov(),
+        "interpretation": _interp(unresolved=[{"description": "B unknown", "affects": "trajectory"}]),
+        "model": {
+            "magnetic_sources": [{"id": "b0", "type": "uniform_magnetic_field", "B_T": [0, 0, 1]}],
+            "particles": [{"id": "ion", "mass_kg": 1.0, "charge_C": 1.0, "position_m": [0, 0, 0], "velocity_m_s": [1, 0, 0]}],
+        },
+        "analysis": {"mode": "trajectory", "duration_s": 1.0, "samples": 11, "max_step_s": -5.0},
+        "observations": [{"id": "p1", "type": "trajectory_sample", "particle_id": "ion", "quantity": "position", "sample_index": 5}],
+    }
+    with pytest.raises(ValueError, match="max_step_s"):
+        explore.validate_explore(bad_lorentz)
+
+    bad_obs_blocked = {
+        "explore_version": 1,
+        "id": "bad-blocked-obs",
+        "title": "Blocked electric with bogus observation type",
+        "kind": "electric",
+        "provenance": _prov(),
+        "interpretation": _interp(unresolved=[{"description": "q unknown", "affects": "static"}]),
+        "model": {"sources": [{"id": "q1", "type": "point", "center_m": [0, 0, 0], "charge_C": 1e-9}]},
+        "observations": [{"id": "e1", "type": "bogus_obs_type", "position_m": [1, 0, 0]}],
+    }
+    with pytest.raises(ValueError):
+        explore.validate_explore(bad_obs_blocked)
+
+
+def test_explore_r1_fixes_inspect_explore_deep_tamper_hardening(tmp_path):
+    # P1-3 & Nit 1: Cover all 5 semantic tamper bypass classes from PR #94 R1.
+    spec = {
+        "explore_version": 1,
+        "id": "deep-tamper",
+        "title": "Deep tamper test",
+        "kind": "electric",
+        "provenance": _prov(),
+        "interpretation": _interp(),
+        "model": {"sources": [{"id": "q1", "type": "point", "center_m": [0, 0, 0], "charge_C": 1e-9}]},
+        "observations": [{"id": "e1", "type": "field", "position_m": [2, 0, 0]}],
+        "variants": [
+            {
+                "id": "v_ok",
+                "scenario_intent": "teacher_hypothesis",
+                "changes": [
+                    {
+                        "operation": "replace_property",
+                        "category": "component_property",
+                        "target_id": "q1",
+                        "expected_role": "source",
+                        "property": "charge_C",
+                        "value": 2e-9,
+                    }
+                ],
+            },
+            {
+                "id": "v_rej",
+                "scenario_intent": "teacher_hypothesis",
+                "changes": [
+                    {
+                        "operation": "replace_property",
+                        "category": "component_property",
+                        "target_id": "q1",
+                        "expected_role": "source",
+                        "property": "charge_C",
+                        "expected_value": 999.0,
+                        "value": 2e-9,
+                    }
+                ],
+            },
+        ],
+        "sweeps": [
+            {
+                "id": "sw1",
+                "target_id": "q1",
+                "expected_role": "source",
+                "category": "component_property",
+                "property": "charge_C",
+                "values": [3e-9],
+                "scenario_intent": "teacher_hypothesis",
+            }
+        ],
+    }
+    good = tmp_path / "good"
+    explore.run_explore(spec, good)
+
+    # Witness A: Forge valid baseline into "rejected"
+    ta = tmp_path / "ta"
+    shutil.copytree(good, ta)
+    shutil.rmtree(ta / "baseline/native")
+    (ta / "baseline/mapping.json").unlink()
+    bsum = decode((ta / "baseline/summary.json").read_bytes())
+    bsum.update(status="rejected", execution_complete=False, code="forged", reason="FORGED")
+    (ta / "baseline/summary.json").write_bytes(encode(bsum))
+    _reseal(ta / "baseline")
+    shutil.rmtree(ta / "variants")
+    shutil.rmtree(ta / "compiled/variants")
+    shutil.rmtree(ta / "sweeps")
+    shutil.rmtree(ta / "compiled/sweeps")
+    _reseal(ta)
+    with pytest.raises(RevisionError, match="passes native lowering"):
+        explore.inspect_explore(ta)
+
+    # Witness B: Flip v_rej old_value_mismatch into forged no_op
+    tb = tmp_path / "tb"
+    shutil.copytree(good, tb)
+    from emfeeld.model_revisions import sha256 as _sha256
+
+    for p in (
+        tb / "variants/v_rej/apply/decision.json",
+        tb / "store/proposals" / _sha256(b"var-v_rej") / "decision.json",
+    ):
+        d = decode(p.read_bytes())
+        d["status"] = "no_op"
+        d["reason"] = "FORGED NO_OP"
+        p.write_bytes(encode(d))
+    outc = decode((tb / "variants/v_rej/apply/outcome.json").read_bytes())
+    outc["status"] = "no_op"
+    outc["decision"]["status"] = "no_op"
+    outc["decision"]["reason"] = "FORGED NO_OP"
+    (tb / "variants/v_rej/apply/outcome.json").write_bytes(encode(outc))
+    _reseal(tb)
+    with pytest.raises(RevisionError, match="disagrees with native revision rules"):
+        explore.inspect_explore(tb)
+
+    # Witness C: Plant evil file in store/ and delete accepted revision from store/
+    tc = tmp_path / "tc"
+    shutil.copytree(good, tc)
+    (tc / "store/evil.txt").write_text("x", encoding="utf-8")
+    _reseal(tc)
+    with pytest.raises(RevisionError, match="unexpected top-level entries in store"):
+        explore.inspect_explore(tc)
+
+    tc2 = tmp_path / "tc2"
+    shutil.copytree(good, tc2)
+    shutil.rmtree(tc2 / "store/revisions" / _sha256(b"var-v_ok"))
+    _reseal(tc2)
+    with pytest.raises(FileNotFoundError):
+        explore.inspect_explore(tc2)
+
+    # Witness D: Tamper apply/REPORT.md or plant file in apply/
+    td = tmp_path / "td"
+    shutil.copytree(good, td)
+    (td / "variants/v_ok/apply/REPORT.md").write_text('{"tampered": true}\n', encoding="utf-8")
+    _reseal(td)
+    with pytest.raises(RevisionError, match="REPORT.md disagrees"):
+        explore.inspect_explore(td)
+
+    td2 = tmp_path / "td2"
+    shutil.copytree(good, td2)
+    (td2 / "variants/v_ok/apply/evil.txt").write_text("x", encoding="utf-8")
+    _reseal(td2)
+    with pytest.raises(RevisionError, match="apply/ has unexpected files"):
+        explore.inspect_explore(td2)
+
+    # Witness E: Downgrade valid sweep member to forged "rejected" or plant file in sweeps/sw1/
+    te = tmp_path / "te"
+    shutil.copytree(good, te)
+    (te / "sweeps/sw1/evil.txt").write_text("x", encoding="utf-8")
+    _reseal(te / "sweeps/sw1")
+    _reseal(te)
+    with pytest.raises(RevisionError, match="unexpected top-level entries"):
+        explore.inspect_explore(te)
+
+    te2 = tmp_path / "te2"
+    shutil.copytree(good, te2)
+    m_ident = "sweep-sw1-01"
+    shutil.rmtree(te2 / "sweeps/sw1/member-01/run")
+    (te2 / "sweeps/sw1/member-01/run.REPORT.md").unlink()
+    (te2 / "sweeps/sw1/member-01/reference.json").unlink()
+    (te2 / "sweeps/sw1/member-01/comparison.json").unlink()
+    for p in (
+        te2 / "sweeps/sw1/member-01/decision.json",
+        te2 / "store/proposals" / _sha256(m_ident.encode()) / "decision.json",
+    ):
+        d = decode(p.read_bytes())
+        d["status"] = "rejected"
+        d["reference"] = None
+        d["reason"] = "FORGED SWEEP REJECTION"
+        p.write_bytes(encode(d))
+    sw_sum = decode((te2 / "sweeps/sw1/summary.json").read_bytes())
+    sw_sum["status"] = "partial"
+    sw_sum["members"][0] = {
+        "index": 1,
+        "value": 3e-9,
+        "revision_id": m_ident,
+        "proposal_sha256": sw_sum["members"][0]["proposal_sha256"],
+        "decision": "rejected",
+        "status": "rejected",
+        "reference": None,
+        "reason": "FORGED SWEEP REJECTION",
+    }
+    (te2 / "sweeps/sw1/summary.json").write_bytes(encode(sw_sum))
+    _reseal(te2 / "sweeps/sw1")
+    _reseal(te2)
+    with pytest.raises(RevisionError, match="disagrees with derived revision"):
+        explore.inspect_explore(te2)
+
+    # Nit 1: Non-hex implementation_sha256 rejected
+    tf = tmp_path / "tf"
+    shutil.copytree(good, tf)
+    rep = decode((tf / "explore_report.json").read_bytes())
+    rep["implementation_sha256"] = {"fake.txt": "Z" * 64}
+    (tf / "explore_report.json").write_bytes(encode(rep))
+    _reseal(tf)
+    with pytest.raises(RevisionError, match="malformed implementation_sha256"):
+        explore.inspect_explore(tf)

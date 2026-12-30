@@ -18,6 +18,7 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -50,6 +51,7 @@ from .model_revisions import (
     validate_and_expand_particle,
     validate_and_expand_source,
 )
+from .observations import _number as _obs_number
 from .output_safety import protect_saved_evidence
 from .scene import scene_from_dict
 
@@ -212,7 +214,13 @@ def _validate_conductor_model(kind: str, model: Any) -> dict:
         surfaces = list(_optional_records(model, "surface_probes"))
         for ident, rec in surfaces:
             _check_keys(rec, ("id", "position_m"), ident)
-            _vec3(rec["position_m"], "position_m", BOUND_M)
+            pos = _vec3(rec["position_m"], "position_m", BOUND_M)
+            p_frac = tuple(Fraction(x) for x in pos)
+            s_dec = plane.signed_distance_dec(p_frac)
+            if abs(s_dec) > plane.plane_membership_tolerance_dec(p_frac):
+                raise ValueError(
+                    f"surface_probe {ident} does not lie on the conducting plane (signed distance {float(s_dec):.3g} m)"
+                )
         forces = list(_optional_records(model, "charge_force_observations"))
         for ident, rec in forces:
             _check_keys(rec, ("id", "charge_id"), ident)
@@ -230,6 +238,10 @@ def _validate_conductor_model(kind: str, model: Any) -> dict:
         if not isinstance(srec, dict):
             raise ValueError("sphere must be an object")
         exact_keys(srec, ("center_m", "radius_m", "boundary"), ("net_charge_C",))
+        if srec["boundary"] == "isolated_charged" and "net_charge_C" not in srec:
+            raise ValueError("isolated_charged sphere requires net_charge_C")
+        if srec["boundary"] != "isolated_charged" and "net_charge_C" in srec:
+            raise ValueError(f"{srec['boundary']} sphere must not supply net_charge_C")
         sphere = ConductingSphere(
             center_m=srec["center_m"],
             radius_m=srec["radius_m"],
@@ -253,7 +265,13 @@ def _validate_conductor_model(kind: str, model: Any) -> dict:
         surfaces = list(_optional_records(model, "surface_probes"))
         for ident, rec in surfaces:
             _check_keys(rec, ("id", "position_m"), ident)
-            _vec3(rec["position_m"], "position_m", BOUND_M)
+            pos = _vec3(rec["position_m"], "position_m", BOUND_M)
+            p_frac = tuple(Fraction(x) for x in pos)
+            _, s_dec = sphere.signed_radial_distance_dec(p_frac)
+            if abs(s_dec) > sphere.surface_membership_tolerance_dec(p_frac):
+                raise ValueError(
+                    f"surface_probe {ident} does not lie on the conducting sphere (radial offset {float(s_dec):.3g} m)"
+                )
         forces = list(_optional_records(model, "charge_force_observations"))
         for ident, rec in forces:
             _check_keys(rec, ("id", "charge_id"), ident)
@@ -275,6 +293,10 @@ def _validate_conductor_model(kind: str, model: Any) -> dict:
             ("center_m", "inner_radius_m", "outer_radius_m", "boundary"),
             ("net_conductor_charge_C",),
         )
+        if crec["boundary"] == "isolated_charged" and "net_conductor_charge_C" not in crec:
+            raise ValueError("isolated_charged cavity requires net_conductor_charge_C")
+        if crec["boundary"] != "isolated_charged" and "net_conductor_charge_C" in crec:
+            raise ValueError(f"{crec['boundary']} cavity must not supply net_conductor_charge_C")
         cavity = ConductingCavityShell(
             center_m=crec["center_m"],
             inner_radius_m=crec["inner_radius_m"],
@@ -306,7 +328,18 @@ def _validate_conductor_model(kind: str, model: Any) -> dict:
             _check_keys(rec, ("id", "surface", "position_m"), ident)
             if rec["surface"] not in SURFACES:
                 raise ValueError(f"surface_probe {ident} surface must be one of {SURFACES}")
-            _vec3(rec["position_m"], "position_m", BOUND_M)
+            pos = _vec3(rec["position_m"], "position_m", BOUND_M)
+            p_frac = tuple(Fraction(x) for x in pos)
+            _, r_dec = cavity.radial_distance_dec(p_frac)
+            target_r = cavity.inner_radius_m if rec["surface"] == "inner" else cavity.outer_radius_m
+            with localcontext() as ctx:
+                ctx.prec = 64
+                s_dec = r_dec - Decimal.from_float(target_r)
+            if abs(s_dec) > cavity.surface_membership_tolerance_dec(p_frac, target_r):
+                raise ValueError(
+                    f"surface_probe {ident} does not lie on the {rec['surface']} conducting surface "
+                    f"(radial offset {float(s_dec):.3g} m)"
+                )
         forces = list(_optional_records(model, "charge_force_observations"))
         for ident, rec in forces:
             _check_keys(rec, ("id", "charge_id"), ident)
@@ -368,34 +401,48 @@ def _compile_analysis(kind: str, raw_analysis: Any) -> tuple[dict, dict]:
 
     if "duration_s" not in raw_analysis or "samples" not in raw_analysis:
         raise ValueError("trajectory analysis requires duration_s and samples")
+    _obs_number(raw_analysis["duration_s"], "duration_s", positive=True)
+    samples = raw_analysis["samples"]
+    if type(samples) is not int or not 2 <= samples <= 100000:
+        raise ValueError("samples must be an integer between 2 and 100000")
     compiled["duration_s"] = raw_analysis["duration_s"]
-    compiled["samples"] = raw_analysis["samples"]
+    compiled["samples"] = samples
     if "checks" in raw_analysis:
-        compiled["checks"] = deepcopy(raw_analysis["checks"])
+        checks = raw_analysis["checks"]
+        if not isinstance(checks, dict):
+            raise ValueError("analysis.checks must be an object")
+        exact_keys(checks, ("position_atol_m", "velocity_atol_m_s", "rtol", "max_normalized_energy_drift"))
+        for key, value in checks.items():
+            _obs_number(value, key, positive=True)
+        compiled["checks"] = deepcopy(checks)
     else:
         compiled["checks"] = deepcopy(DEFAULT_TRAJECTORY_CHECKS)
         defaults["analysis.checks"] = deepcopy(DEFAULT_TRAJECTORY_CHECKS)
     if "max_step_s" in raw_analysis:
+        _obs_number(raw_analysis["max_step_s"], "max_step_s", positive=True)
         compiled["max_step_s"] = raw_analysis["max_step_s"]
     return compiled, defaults
 
 
-def _compile_presentation(raw_pres: Any, pres_id: str) -> tuple[dict, bool]:
+def _compile_presentation(
+    raw_pres: Any, pres_id: str, *, default_bounds: list[float] | None = None
+) -> tuple[dict, bool]:
+    fallback_bounds = list(DEFAULT_BOUNDS_M) if default_bounds is None else list(default_bounds)
     if raw_pres is None:
         return {
             "presentation_version": 1,
             "id": pres_id,
-            "bounds_m": list(DEFAULT_BOUNDS_M),
-        }, True
+            "bounds_m": fallback_bounds,
+        }, default_bounds is None
     if not isinstance(raw_pres, dict):
         raise ValueError("presentation must be an object")
     exact_keys(raw_pres, (), ("bounds_m", "camera", "replay_seconds", "entity_order"))
     compiled: dict[str, Any] = {
         "presentation_version": 1,
         "id": pres_id,
-        "bounds_m": deepcopy(raw_pres["bounds_m"]) if "bounds_m" in raw_pres else list(DEFAULT_BOUNDS_M),
+        "bounds_m": deepcopy(raw_pres["bounds_m"]) if "bounds_m" in raw_pres else fallback_bounds,
     }
-    used_default_bounds = "bounds_m" not in raw_pres
+    used_default_bounds = ("bounds_m" not in raw_pres) and (default_bounds is None)
     for key in ("camera", "replay_seconds", "entity_order"):
         if key in raw_pres:
             compiled[key] = deepcopy(raw_pres[key])
@@ -440,7 +487,7 @@ def _validate_variant_change(change: Any) -> None:
         _validate_provenance(change["provenance"], allow_unknown_or_computed=True)
 
 
-def _validate_variants_schema(raw_variants: Any) -> list[dict]:
+def _validate_variants_schema(raw_variants: Any, *, inherited_bounds: list[float]) -> list[dict]:
     if raw_variants is None:
         return []
     if not isinstance(raw_variants, list) or not 1 <= len(raw_variants) <= MAX_VARIANTS:
@@ -464,7 +511,9 @@ def _validate_variants_schema(raw_variants: Any) -> list[dict]:
         if "provenance" in var:
             _validate_provenance(var["provenance"], allow_unknown_or_computed=True)
         if "presentation" in var:
-            vpres, _ = _compile_presentation(var["presentation"], f"pres_{vid}")
+            vpres, _ = _compile_presentation(
+                var["presentation"], f"pres_{vid}", default_bounds=inherited_bounds
+            )
             _validate_presentation_geometry(vpres)
         changes = var["changes"]
         if not isinstance(changes, list) or not 1 <= len(changes) <= 4:
@@ -569,7 +618,7 @@ def _compile_spec(parsed: dict) -> dict[str, Any]:
 
     provenance = _validate_provenance(
         parsed["provenance"],
-        allow_unknown_or_computed=(kind in CONDUCTOR_KINDS),
+        allow_unknown_or_computed=False,
     )
     interpretation, used_default_reqs = _validate_interpretation(parsed["interpretation"], kind)
     defaults_applied: dict[str, Any] = {}
@@ -617,7 +666,9 @@ def _compile_spec(parsed: dict) -> dict[str, Any]:
         defaults_applied["presentation.bounds_m"] = list(presentation["bounds_m"])
     _validate_presentation_geometry(presentation)
 
-    variants = _validate_variants_schema(parsed.get("variants"))
+    variants = _validate_variants_schema(
+        parsed.get("variants"), inherited_bounds=presentation["bounds_m"]
+    )
     sweep_specs = _validate_sweeps_schema(parsed.get("sweeps"))
     for sw in sweep_specs:
         sw_prov = sw.get("provenance", provenance)
@@ -744,7 +795,7 @@ def _compile_spec(parsed: dict) -> dict[str, Any]:
     if unresolved:
         blocking.append(f"incomplete_physics: {unresolved}")
 
-    # Preflight-validate baseline presentation, sweeps, and (when runnable) full observation lowering.
+    # Preflight-validate baseline presentation, sweeps, and full observation/analysis lowering unconditionally.
     preview_parent = _preview_parent_snapshot(
         kind,
         exp_id,
@@ -758,11 +809,24 @@ def _compile_spec(parsed: dict) -> dict[str, Any]:
     )
     model_runs._presentation(presentation, preview_parent)
     dummy_ref = {"model_id": exp_id, "revision_id": "root", "sha256": "0" * 64}
+    preview_sw_resolved: list[str] = []
     for sw in sweep_specs:
-        sw_spec, _ = _compile_sweep_spec(sw, dummy_ref, preview_parent, provenance)
+        sw_spec, sw_resolved = _compile_sweep_spec(sw, dummy_ref, preview_parent, provenance)
         sweeps.validate_spec(sw_spec, preview_parent)
-    if not blocking:
-        model_runs.lower(preview_parent, investigation, analysis, presentation)
+        if sw_resolved:
+            preview_sw_resolved.append(f"{sw['id']}:{sw['target_id']}.{sw['property']}")
+    preview_var_resolved: list[str] = []
+    for var in variants:
+        try:
+            _, var_notes = _compile_variant_proposal(var, dummy_ref, preview_parent, provenance)
+            preview_var_resolved.extend(var_notes)
+        except RevisionError:
+            pass
+    # Sanitize only unresolved/requirements when preflight-checking observations & analysis schema.
+    sanitized_parent = deepcopy(preview_parent)
+    sanitized_parent["interpretation"]["requirements"] = list(REQUIREMENTS)
+    sanitized_parent["interpretation"]["unresolved"] = []
+    model_runs.lower(sanitized_parent, investigation, analysis, presentation)
 
     return {
         "category": "named_model",
@@ -772,6 +836,8 @@ def _compile_spec(parsed: dict) -> dict[str, Any]:
         "provenance": provenance,
         "interpretation": interpretation,
         "defaults_applied": defaults_applied,
+        "preview_resolved_var_expected": preview_var_resolved,
+        "preview_resolved_sw_expected": preview_sw_resolved,
         "source": compiled_source,
         "source_bytes": compiled_source_bytes,
         "assignment": assignment,
@@ -1000,10 +1066,215 @@ def _implementation_hashes() -> dict[str, str]:
     return {p.name: sha256(p.read_bytes()) for p in sorted(Path(__file__).parent.glob("*.py"))}
 
 
+_ADMITTED_COMPARISONS = ("variant_minus_baseline", "separate_event_states_not_equal_times")
+
+
+def _is_complete_comparison(cmp_doc: dict, requested_ids: list[str]) -> bool:
+    measurements = cmp_doc.get("measurements")
+    return (
+        cmp_doc.get("status") == "complete"
+        and isinstance(measurements, list)
+        and [m.get("id") for m in measurements] == requested_ids
+        and all(m.get("comparison") in _ADMITTED_COMPARISONS for m in measurements)
+    )
+
+
+def _verify_rejected_run(
+    run_dir: Path, revision: dict, inv: dict, ana: dict, pres: dict, summary: dict
+) -> None:
+    """Confirm a run recorded as status=='rejected' genuinely fails native lowering."""
+    if summary.get("execution_complete") is not False:
+        raise RevisionError("explore_integrity", "rejected run must have execution_complete=False")
+    if (run_dir / "native").exists() or (run_dir / "mapping.json").exists():
+        raise RevisionError("explore_integrity", "rejected run must not contain native/ or mapping.json")
+    try:
+        model_runs.lower(revision, inv, ana, pres)
+    except (RevisionError, ValueError) as exc:
+        exp_code = getattr(exc, "code", "invalid_analysis")
+        if summary.get("code") != exp_code or summary.get("reason") != str(exc):
+            raise RevisionError(
+                "explore_integrity",
+                f"rejected run code/reason disagrees with native lowering ({exp_code}: {exc})",
+            ) from exc
+    else:
+        raise RevisionError("explore_integrity", "run recorded as rejected actually passes native lowering")
+
+
+def _expected_apply_report_bytes(outcome: dict) -> bytes:
+    lines = [
+        "# Native revision-and-view attempt",
+        "",
+        f"Status: **{outcome['status']}**",
+        "",
+        "The exact proposal and reused settings are retained in inputs/.",
+        "A native accepted revision is construction-valid, not a numerical certification.",
+        "No source facts, launch conditions, tolerances or requested measurements were silently changed.",
+        "",
+    ]
+    decision = outcome.get("decision", {})
+    lines += [f"Revision decision: {decision.get('status', 'not available')}"]
+    if decision.get("reference"):
+        lines += [
+            f"Model: {decision['reference']['model_id']}",
+            f"Revision: {decision['reference']['revision_id']}",
+        ]
+    calculation = outcome.get("calculation", {})
+    if calculation:
+        lines += [
+            "",
+            f"Calculation: {calculation['status']}",
+            f"Unfulfilled requests: {calculation.get('unfulfilled_requests', {})}",
+            "Full numerical evidence is in run/; that directory remains sealed.",
+        ]
+    presentation = outcome.get("presentation", {})
+    lines += ["", f"Presentation: {presentation.get('status', 'not_requested')}"]
+    if presentation.get("reason"):
+        lines += [str(presentation["reason"])]
+    lines += [
+        "",
+        "A scenario change is not a physical transition in time.",
+        "Interpretation fidelity, numerical checks, coverage and teacher usefulness remain separate.",
+        "Textbook-answer completeness is optional. This run is not independent review.",
+        "",
+    ]
+    return "\n".join(lines).encode("utf-8")
+
+
+def _verify_apply_artifacts(
+    apply_dir: Path,
+    vid: str,
+    exp_prop_bytes: bytes,
+    exp_vpres_bytes: bytes,
+    expected_compiled_bytes: dict[str, bytes],
+    base_dir: Path,
+    root_ref: dict,
+    has_pres_override: bool,
+    decision: dict,
+    outcome: dict,
+    child_sum: dict | None,
+) -> None:
+    """Verify exact apply/ directory inventory and auxiliary records against native bindings."""
+    inputs_dir = apply_dir / "inputs"
+    expected_inputs = {"proposal.json", "investigation.json", "analysis.json", "presentation.json", "template.json"}
+    if not inputs_dir.is_dir() or {p.name for p in inputs_dir.iterdir()} != expected_inputs:
+        raise RevisionError("explore_integrity", f"variant '{vid}' apply/inputs/ has unexpected files")
+
+    if decision.get("status") == "accepted":
+        expected_apply_entries = {
+            "inputs",
+            "started.json",
+            "decision.json",
+            "reference.json",
+            "run",
+            "run.REPORT.md",
+            "calculation.json",
+            "outcome.json",
+            "REPORT.md",
+        }
+    else:
+        expected_apply_entries = {"inputs", "started.json", "decision.json", "outcome.json", "REPORT.md"}
+    if {p.name for p in apply_dir.iterdir()} != expected_apply_entries:
+        raise RevisionError("explore_integrity", f"variant '{vid}' apply/ has unexpected files")
+
+    template = decode((inputs_dir / "template.json").read_bytes())
+    if not isinstance(template, dict):
+        raise RevisionError("explore_integrity", f"variant '{vid}' template.json must be an object")
+    expected_tpl_keys = {"run_id", "reference", "root_reference", "integrity_sha256", "settings_sha256", "reuse"}
+    if has_pres_override:
+        expected_tpl_keys.add("explicit_overrides")
+    if set(template) != expected_tpl_keys:
+        raise RevisionError("explore_integrity", f"variant '{vid}' template.json has unexpected keys")
+    expected_settings_sha = {
+        k: sha256(expected_compiled_bytes[k]) for k in ("investigation.json", "analysis.json", "presentation.json")
+    }
+    if (
+        template["run_id"] != "baseline"
+        or template["reference"] != root_ref
+        or template["root_reference"] != root_ref
+        or template["integrity_sha256"] != sha256((base_dir / "integrity.json").read_bytes())
+        or template["settings_sha256"] != expected_settings_sha
+        or template["reuse"] != "settings only; fresh calculations, no inherited numerical pass"
+    ):
+        raise RevisionError("explore_integrity", f"variant '{vid}' template.json disagrees with baseline settings")
+    if has_pres_override:
+        ov = template["explicit_overrides"]
+        if (
+            not isinstance(ov, dict)
+            or set(ov) != {"presentation.json"}
+            or not isinstance(ov["presentation.json"], dict)
+            or set(ov["presentation.json"]) != {"source", "sha256", "replaces_sha256"}
+            or not isinstance(ov["presentation.json"]["source"], str)
+            or ov["presentation.json"]["sha256"] != sha256(exp_vpres_bytes)
+            or ov["presentation.json"]["replaces_sha256"] != expected_settings_sha["presentation.json"]
+        ):
+            raise RevisionError("explore_integrity", f"variant '{vid}' template explicit_overrides disagrees")
+
+    started = decode((apply_dir / "started.json").read_bytes())
+    expected_input_hashes = {p.name: sha256(p.read_bytes()) for p in sorted(inputs_dir.iterdir())}
+    expected_started = {
+        "workflow_version": 1,
+        "status": "started",
+        "run_id": f"var-{vid}",
+        "input_sha256": expected_input_hashes,
+        "view_requested": False,
+        "render_requested": False,
+        "sample_index": 0,
+        "meaning": "Only outcome.json completes this attempt; never infer success from accepted revision alone.",
+    }
+    if not _exact_json_equal(started, expected_started):
+        raise RevisionError("explore_integrity", f"variant '{vid}' started.json disagrees with apply inputs")
+
+    expected_outcome_keys = {
+        "workflow_version",
+        "status",
+        "output",
+        "decision",
+        "presentation",
+        "settings_from",
+        "verification",
+    }
+    if decision.get("status") == "accepted":
+        expected_outcome_keys |= {"calculation", "recorded_run"}
+    if not isinstance(outcome, dict) or set(outcome) != expected_outcome_keys:
+        raise RevisionError("explore_integrity", f"variant '{vid}' outcome.json has unexpected keys")
+    if (
+        type(outcome["workflow_version"]) is not int
+        or outcome["workflow_version"] != 1
+        or not isinstance(outcome["output"], str)
+        or not outcome["output"].strip()
+        or not _exact_json_equal(outcome["presentation"], {"status": "not_requested"})
+        or not _exact_json_equal(outcome["settings_from"], template)
+        or outcome["verification"] != "native checks, not independent source/correctness review"
+    ):
+        raise RevisionError("explore_integrity", f"variant '{vid}' outcome.json metadata disagrees with apply record")
+
+    if decision.get("status") == "accepted":
+        if decode((apply_dir / "reference.json").read_bytes()) != decision["reference"]:
+            raise RevisionError("explore_integrity", f"variant '{vid}' apply/reference.json disagrees with decision")
+        calc_doc = decode((apply_dir / "calculation.json").read_bytes())
+        if (
+            child_sum is None
+            or not isinstance(outcome["recorded_run"], str)
+            or not outcome["recorded_run"].strip()
+            or not _exact_json_equal(calc_doc, child_sum)
+            or not _exact_json_equal(outcome["calculation"], child_sum)
+        ):
+            raise RevisionError("explore_integrity", f"variant '{vid}' calculation.json disagrees with child run summary")
+
+    if (apply_dir / "REPORT.md").read_bytes() != _expected_apply_report_bytes(outcome):
+        raise RevisionError("explore_integrity", f"variant '{vid}' apply/REPORT.md disagrees with outcome")
+
+
 def validate_explore(spec: dict | bytes | bytearray | str | Path) -> dict[str, Any]:
     """Validate an explore_version: 1 document without writing files or running physics."""
     parsed, raw, _ = _load_spec(spec)
     compiled = _compile_spec(parsed)
+    defaults = deepcopy(compiled["defaults_applied"])
+    if not compiled["blocking_reasons"]:
+        if compiled.get("preview_resolved_var_expected"):
+            defaults["variant_expected_values"] = list(compiled["preview_resolved_var_expected"])
+        if compiled.get("preview_resolved_sw_expected"):
+            defaults["sweep_expected_values"] = list(compiled["preview_resolved_sw_expected"])
     return {
         "valid_schema": True,
         "explore_version": EXPLORE_VERSION,
@@ -1013,7 +1284,7 @@ def validate_explore(spec: dict | bytes | bytearray | str | Path) -> dict[str, A
         "input_sha256": sha256(raw),
         "runnable": not compiled["blocking_reasons"],
         "blocking_reasons": list(compiled["blocking_reasons"]),
-        "defaults_applied": deepcopy(compiled["defaults_applied"]),
+        "defaults_applied": defaults,
         "variant_count": len(compiled.get("variants", [])),
         "sweep_count": len(compiled.get("sweeps", [])),
     }
@@ -1166,7 +1437,9 @@ def run_explore(spec: dict | bytes | bytearray | str | Path, output: str | Path)
                 put(prop_path, encode(proposal))
                 var_pres_path = None
                 if "presentation" in var:
-                    var_pres, _ = _compile_presentation(var["presentation"], f"pres_{vid}")
+                    var_pres, _ = _compile_presentation(
+                        var["presentation"], f"pres_{vid}", default_bounds=compiled["presentation"]["bounds_m"]
+                    )
                     var_pres_path = comp_var_dir / f"{vid}_presentation.json"
                     put(var_pres_path, encode(var_pres))
                 apply_dir = var_dir / "apply"
@@ -1194,6 +1467,10 @@ def run_explore(spec: dict | bytes | bytearray | str | Path, output: str | Path)
                     vrow["comparison_path"] = cmp_path.relative_to(output_dir).as_posix()
                     vrow["comparison_status"] = cmp["status"]
                     vrow["measurements"] = cmp["measurements"]
+                    requested_ids = [o["id"] for o in compiled["investigation"]["observations"]]
+                    if not _is_complete_comparison(cmp, requested_ids):
+                        vrow["status"] = "partial"
+                        vrow["reason"] = "native comparison unavailable for at least one observation"
                 else:
                     reason = outcome["decision"].get("reason")
                     if not reason and "calculation" in outcome:
@@ -1351,7 +1628,11 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
 
     impl_hashes = report.get("implementation_sha256")
     if not isinstance(impl_hashes, dict) or not impl_hashes or any(
-        not isinstance(k, str) or not isinstance(v, str) or len(v) != 64 for k, v in impl_hashes.items()
+        not isinstance(k, str)
+        or not k.endswith(".py")
+        or not isinstance(v, str)
+        or re.fullmatch(r"[0-9a-f]{64}", v) is None
+        for k, v in impl_hashes.items()
     ):
         raise RevisionError("explore_integrity", "explore_report.json has malformed implementation_sha256")
 
@@ -1429,13 +1710,18 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
         if not fpath.is_file() or fpath.read_bytes() != exp_bytes:
             raise RevisionError("explore_integrity", f"compiled/{fname} disagrees with inputs/explore.json")
 
-    store = ModelStore(root / "store")
+    store_dir = root / "store"
+    store = ModelStore(store_dir)
     root_ref = store.info["root"]
     if (
         store.info.get("source_sha256") != sha256(expected_compiled_bytes["source.json"])
         or store.info.get("import_sha256") != sha256(expected_compiled_bytes["assignment.json"])
+        or not (store_dir / "original.json").is_file()
+        or (store_dir / "original.json").read_bytes() != expected_compiled_bytes["source.json"]
+        or not (store_dir / "import.json").is_file()
+        or (store_dir / "import.json").read_bytes() != expected_compiled_bytes["assignment.json"]
     ):
-        raise RevisionError("explore_integrity", "store model.json disagrees with compiled source/assignment")
+        raise RevisionError("explore_integrity", "store model.json/original.json/import.json disagrees with compiled source/assignment")
     if (compiled_dir / "root.reference.json").read_bytes() != encode(root_ref):
         raise RevisionError("explore_integrity", "compiled/root.reference.json disagrees with store root")
     root_revision, _ = store.read(root_ref)
@@ -1449,6 +1735,15 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
     for fname in ("investigation.json", "analysis.json", "presentation.json"):
         if (base_dir / fname).read_bytes() != expected_compiled_bytes[fname]:
             raise RevisionError("explore_integrity", f"baseline/{fname} disagrees with compiled/{fname}")
+    if base_sum.get("status") == "rejected":
+        _verify_rejected_run(
+            base_dir,
+            root_revision,
+            compiled["investigation"],
+            compiled["analysis"],
+            compiled["presentation"],
+            base_sum,
+        )
     base_obs = _extract_run_observations(base_dir, base_rev, base_val)
     expected_baseline: dict[str, Any] = {
         "status": base_sum["status"],
@@ -1479,6 +1774,9 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
         "presentation.json",
         "root.reference.json",
     }
+    expected_revision_dirs = {sha256(b"root")}
+    expected_proposal_dirs: set[str] = set()
+    requested_ids = [o["id"] for o in compiled["investigation"]["observations"]]
     expected_defaults = deepcopy(compiled["defaults_applied"])
     expected_variants: list[dict[str, Any]] = []
     expected_sweeps: list[dict[str, Any]] = []
@@ -1522,15 +1820,19 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                 apply_dir = var_dir / "apply"
                 if (apply_dir / "inputs/proposal.json").read_bytes() != exp_prop_bytes:
                     raise RevisionError("explore_integrity", f"variant '{vid}' apply input proposal disagrees with compiled proposal")
-                if "presentation" in var:
+                has_pres_override = "presentation" in var
+                if has_pres_override:
                     pres_name = f"{vid}_presentation.json"
                     expected_comp_var_files.add(pres_name)
-                    exp_vpres, _ = _compile_presentation(var["presentation"], f"pres_{vid}")
+                    exp_vpres, _ = _compile_presentation(
+                        var["presentation"], f"pres_{vid}", default_bounds=compiled["presentation"]["bounds_m"]
+                    )
                     exp_vpres_bytes = encode(exp_vpres)
                     vpres_path = compiled_dir / "variants" / pres_name
                     if not vpres_path.is_file() or vpres_path.read_bytes() != exp_vpres_bytes:
                         raise RevisionError("explore_integrity", f"compiled presentation for variant '{vid}' disagrees")
                 else:
+                    exp_vpres = compiled["presentation"]
                     exp_vpres_bytes = expected_compiled_bytes["presentation.json"]
                 if (apply_dir / "inputs/presentation.json").read_bytes() != exp_vpres_bytes:
                     raise RevisionError("explore_integrity", f"variant '{vid}' apply presentation disagrees")
@@ -1542,7 +1844,9 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                 decision = decode((apply_dir / "decision.json").read_bytes())
                 if not _exact_json_equal(outcome.get("decision"), decision):
                     raise RevisionError("explore_integrity", f"variant '{vid}' outcome decision disagrees with decision.json")
-                store_prop_dir = root / "store" / "proposals" / sha256(f"var-{vid}".encode())
+                prop_hash = sha256(f"var-{vid}".encode())
+                expected_proposal_dirs.add(prop_hash)
+                store_prop_dir = store_dir / "proposals" / prop_hash
                 if (
                     not (store_prop_dir / "proposal.json").is_file()
                     or (store_prop_dir / "proposal.json").read_bytes() != exp_prop_bytes
@@ -1553,15 +1857,22 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                 # Re-derive exact expected descendant revision against current known entity IDs.
                 expected_child = None
                 expected_child_ref = None
+                derive_exc: Exception | None = None
                 try:
                     expected_child = _derive_expected_variant(root_revision, exp_prop, root_ref, known_ids)
                     expected_child_ref = identity(expected_child, encode(expected_child))
-                except (ValueError, RevisionError):
+                except (ValueError, RevisionError) as exc:
                     expected_child = None
+                    derive_exc = exc
 
+                child_sum: dict | None = None
                 if expected_child is not None:
                     if decision.get("status") != "accepted" or decision.get("reference") != expected_child_ref:
                         raise RevisionError("explore_integrity", f"variant '{vid}' decision disagrees with derived revision")
+                    expected_revision_dirs.add(prop_hash)
+                    stored_child, _ = store.read(expected_child_ref)
+                    if not _exact_json_equal(stored_child, expected_child):
+                        raise RevisionError("explore_integrity", f"store revision for variant '{vid}' disagrees with derived revision")
                     known_ids |= set(expected_child["entities"])
                     child_run_dir = apply_dir / "run"
                     child_run, child_rev, child_sum, _ = model_runs.inspect_run(
@@ -1576,14 +1887,45 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                     ):
                         if (child_run_dir / fname).read_bytes() != exp_b:
                             raise RevisionError("explore_integrity", f"variant '{vid}' run/{fname} disagrees with apply inputs")
+                    if child_sum.get("status") == "rejected":
+                        _verify_rejected_run(
+                            child_run_dir,
+                            expected_child,
+                            compiled["investigation"],
+                            compiled["analysis"],
+                            exp_vpres,
+                            child_sum,
+                        )
                     expected_outcome_status = "complete" if child_sum["execution_complete"] else "incomplete"
                     if outcome.get("status") != expected_outcome_status:
                         raise RevisionError("explore_integrity", f"variant '{vid}' outcome status disagrees with child run")
                 else:
-                    if decision.get("status") not in ("rejected", "no_op") or decision.get("reference") is not None:
-                        raise RevisionError("explore_integrity", f"variant '{vid}' should have been rejected by native revision rules")
-                    if outcome.get("status") != decision.get("status") or (apply_dir / "run").exists():
+                    exp_dec_status = "no_op" if getattr(derive_exc, "code", "") == "no_op" else "rejected"
+                    exp_dec_code = getattr(derive_exc, "code", "invalid_proposal")
+                    exp_dec_reason = str(derive_exc)
+                    if (
+                        decision.get("status") != exp_dec_status
+                        or decision.get("code") != exp_dec_code
+                        or decision.get("reason") != exp_dec_reason
+                        or decision.get("reference") is not None
+                    ):
+                        raise RevisionError("explore_integrity", f"variant '{vid}' rejection decision disagrees with native revision rules")
+                    if outcome.get("status") != exp_dec_status or (apply_dir / "run").exists():
                         raise RevisionError("explore_integrity", f"rejected variant '{vid}' has unexpected run or outcome status")
+
+                _verify_apply_artifacts(
+                    apply_dir,
+                    vid,
+                    exp_prop_bytes,
+                    exp_vpres_bytes,
+                    expected_compiled_bytes,
+                    base_dir,
+                    root_ref,
+                    has_pres_override,
+                    decision,
+                    outcome,
+                    child_sum,
+                )
 
                 vrow: dict[str, Any] = {
                     "id": vid,
@@ -1604,12 +1946,15 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                     vrow["comparison_path"] = (var_dir / "comparison.json").relative_to(root).as_posix()
                     vrow["comparison_status"] = recomputed_cmp["status"]
                     vrow["measurements"] = recomputed_cmp["measurements"]
+                    if not _is_complete_comparison(recomputed_cmp, requested_ids):
+                        vrow["status"] = "partial"
+                        vrow["reason"] = "native comparison unavailable for at least one observation"
                 else:
                     if {p.name for p in var_dir.iterdir()} != {"apply"}:
                         raise RevisionError("explore_integrity", f"unexpected files in non-complete variant '{vid}'")
                     reason = decision.get("reason")
-                    if not reason and "calculation" in outcome:
-                        reason = outcome["calculation"].get("reason")
+                    if not reason and child_sum is not None:
+                        reason = child_sum.get("reason")
                     if reason:
                         vrow["reason"] = reason
                 expected_variants.append(vrow)
@@ -1641,18 +1986,102 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                 if not spec_path.is_file() or spec_path.read_bytes() != exp_sw_bytes:
                     raise RevisionError("explore_integrity", f"compiled sweep spec for '{sid}' disagrees with input")
                 sw_dir = root / "sweeps" / sid
+                if {p.name for p in (sw_dir / "inputs").iterdir()} != {
+                    "sweep.json",
+                    "template.json",
+                    "investigation.json",
+                    "analysis.json",
+                    "presentation.json",
+                }:
+                    raise RevisionError("explore_integrity", f"sweep '{sid}' inputs/ has unexpected files")
                 if (sw_dir / "inputs/sweep.json").read_bytes() != exp_sw_bytes:
                     raise RevisionError("explore_integrity", f"sweep '{sid}' input spec disagrees with compiled spec")
                 for fname in ("investigation.json", "analysis.json", "presentation.json"):
                     if (sw_dir / "inputs" / fname).read_bytes() != expected_compiled_bytes[fname]:
                         raise RevisionError("explore_integrity", f"sweep '{sid}' inputs/{fname} disagrees with compiled settings")
+                expected_sw_top = {
+                    "inputs",
+                    "started.json",
+                    "parent.reference.json",
+                    "baseline",
+                    "baseline.REPORT.md",
+                    "summary.json",
+                    "REPORT.md",
+                    "integrity.json",
+                    *(f"member-{i:02d}" for i in range(1, len(sw["values"]) + 1)),
+                }
+                if {p.name for p in sw_dir.iterdir()} != expected_sw_top:
+                    raise RevisionError("explore_integrity", f"sweep '{sid}' has unexpected top-level entries")
                 sw_report = sweeps.inspect_sweep(sw_dir)
                 if sw_report.get("parent") != root_ref or sw_report.get("id") != sid:
                     raise RevisionError("explore_integrity", f"sweep '{sid}' parent or id disagrees with explore root")
+                if sw_report.get("baseline", {}).get("status") != "complete":
+                    raise RevisionError("explore_integrity", f"sweep '{sid}' baseline disagrees with complete explore baseline")
                 members_summary = []
                 for m in sw_report["members"]:
+                    idx = m["index"]
+                    ident = sweeps._member_id(sid, idx)
+                    m_dir = sw_dir / f"member-{idx:02d}"
+                    m_prop_bytes = (m_dir / "proposal.json").read_bytes()
+                    m_prop = decode(m_prop_bytes)
+                    m_dec = decode((m_dir / "decision.json").read_bytes())
+                    m_hash = sha256(ident.encode())
+                    expected_proposal_dirs.add(m_hash)
+                    m_store_prop = store_dir / "proposals" / m_hash
+                    if (
+                        not (m_store_prop / "proposal.json").is_file()
+                        or (m_store_prop / "proposal.json").read_bytes() != m_prop_bytes
+                        or not _exact_json_equal(decode((m_store_prop / "decision.json").read_bytes()), m_dec)
+                    ):
+                        raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} disagrees with store proposal record")
+
+                    exp_m_child = None
+                    exp_m_ref = None
+                    m_derive_exc: Exception | None = None
+                    try:
+                        exp_m_child = derive_v1(root_revision, m_prop, root_ref)
+                        exp_m_ref = identity(exp_m_child, encode(exp_m_child))
+                    except (ValueError, RevisionError) as exc:
+                        m_derive_exc = exc
+
+                    if exp_m_child is not None:
+                        if m_dec.get("status") != "accepted" or m_dec.get("reference") != exp_m_ref:
+                            raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} decision disagrees with derived revision")
+                        expected_revision_dirs.add(m_hash)
+                        m_stored_rev, _ = store.read(exp_m_ref)
+                        if not _exact_json_equal(m_stored_rev, exp_m_child):
+                            raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} store revision disagrees")
+                        _, _, m_child_sum, _ = model_runs.inspect_run(m_dir / "run", expected_reference=exp_m_ref)
+                        if m_child_sum.get("status") == "rejected":
+                            _verify_rejected_run(
+                                m_dir / "run",
+                                exp_m_child,
+                                compiled["investigation"],
+                                compiled["analysis"],
+                                compiled["presentation"],
+                                m_child_sum,
+                            )
+                        exp_m_entries = {"proposal.json", "decision.json", "reference.json", "run", "run.REPORT.md"}
+                        if m_child_sum["execution_complete"]:
+                            exp_m_entries.add("comparison.json")
+                        if {p.name for p in m_dir.iterdir()} != exp_m_entries:
+                            raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} has unexpected files")
+                    else:
+                        exp_m_status = "no_op" if getattr(m_derive_exc, "code", "") == "no_op" else "rejected"
+                        exp_m_code = getattr(m_derive_exc, "code", "invalid_proposal")
+                        exp_m_reason = str(m_derive_exc)
+                        if (
+                            m_dec.get("status") != exp_m_status
+                            or m_dec.get("code") != exp_m_code
+                            or m_dec.get("reason") != exp_m_reason
+                            or m_dec.get("reference") is not None
+                        ):
+                            raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} rejection disagrees with native derivation")
+                        if {p.name for p in m_dir.iterdir()} != {"proposal.json", "decision.json"}:
+                            raise RevisionError("explore_integrity", f"rejected sweep '{sid}' member-{idx:02d} has unexpected files")
+
                     mrow: dict[str, Any] = {
-                        "index": m["index"],
+                        "index": idx,
                         "value": m["value"],
                         "revision_id": m["revision_id"],
                         "decision": m["decision"],
@@ -1706,6 +2135,24 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                     "reason": "baseline run did not complete; sweep not executed",
                 }
             )
+
+    # Verify exact store/ inventory and every revision/proposal directory inside store/
+    if {p.name for p in store_dir.iterdir()} != {"model.json", "original.json", "import.json", "revisions", "proposals"}:
+        raise RevisionError("explore_integrity", "unexpected top-level entries in store/")
+    if {p.name for p in (store_dir / "revisions").iterdir()} != expected_revision_dirs:
+        raise RevisionError("explore_integrity", "unexpected revision directories in store/revisions/")
+    for rdir_name in expected_revision_dirs:
+        if {p.name for p in (store_dir / "revisions" / rdir_name).iterdir()} != {"revision.json", "reference.json"}:
+            raise RevisionError("explore_integrity", f"unexpected files in store/revisions/{rdir_name}")
+    if {p.name for p in (store_dir / "proposals").iterdir()} != expected_proposal_dirs:
+        raise RevisionError("explore_integrity", "unexpected proposal directories in store/proposals/")
+    for pdir_name in expected_proposal_dirs:
+        if {p.name for p in (store_dir / "proposals" / pdir_name).iterdir()} != {
+            "proposal.json",
+            "pending.json",
+            "decision.json",
+        }:
+            raise RevisionError("explore_integrity", f"unexpected files in store/proposals/{pdir_name}")
 
     if {p.name for p in root.iterdir()} != expected_top:
         raise RevisionError("explore_integrity", "unexpected top-level entries in explore directory")
