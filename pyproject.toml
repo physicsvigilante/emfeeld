@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "emfeeld"
 version = "0.1.0"
-description = "Composable analytic electric and gravitational fields in 3D"
+description = "Composable analytic electrostatic, gravitational, magnetostatic, Lorentz, and conductor-image field explorer in 3D"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26,<3", "scipy>=1.12,<2"]
 
