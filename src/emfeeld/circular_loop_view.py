@@ -15,15 +15,8 @@ import numpy as np
 
 from .circular_loop_magnetism import CircularLoopState, lesson_from_bytes, load_lesson, teaching_case
 from .circular_loop_presentation import prepare
+from ._io import sha256_bytes as _sha, write_json as _write_json
 from .output_safety import protect_saved_evidence
-
-
-def _write_json(path, value):
-    Path(path).write_text(json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n",
-                          encoding="utf-8")
-
-
-from ._io import sha256_bytes as _sha
 
 
 class CircularLoopLesson:
@@ -355,7 +348,7 @@ def save_snapshot(authored: CircularLoopState, destination, *, lesson=None,
             field_arrow_display_xyz=data.field_arrow_display_xyz,
             probe_display_xyz=data.probe_display_xyz)
         files = ("circular_loop_magnetism.py",
-                 "circular_loop_presentation.py", "circular_loop_view.py")
+                 "circular_loop_presentation.py", "circular_loop_view.py", "_io.py")
         hashes = {f: _sha((Path(__file__).parent/f).read_bytes()) for f in files}
         report = {
             "model": "ideal_circular_current_loop_axis",

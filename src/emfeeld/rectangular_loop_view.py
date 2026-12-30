@@ -361,7 +361,8 @@ def save_snapshot(authored: RectangularLoopState, destination, *,
             display_force_vectors=data.side_force_vectors_display_xyz)
         file_names = ("rectangular_loop_torque.py",
                       "rectangular_loop_presentation.py",
-                      "rectangular_loop_view.py")
+                      "rectangular_loop_view.py",
+                      "_io.py")
         code = {f: _sha((Path(__file__).parent/f).read_bytes()) for f in file_names}
         report = {
             "model": "ideal_rectangular_current_loop_uniform_B",

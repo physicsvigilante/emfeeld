@@ -146,3 +146,37 @@ def test_io_inventory_and_write_json(tmp_path):
 
     with pytest.raises(ValueError):
         _io.write_json(tmp_path / "nan.json", {"x": float("nan")})
+
+
+def test_lesson_snapshot_code_hashes_include_shared_plumbing(tmp_path):
+    from emfeeld import (
+        capacitor_lesson,
+        capacitor_view,
+        circular_loop_magnetism,
+        circular_loop_view,
+        rectangular_loop_torque,
+        rectangular_loop_view,
+        wire_magnetism,
+        wire_view,
+    )
+
+    cap_rep = capacitor_view.save_snapshot(capacitor_lesson.CapacitorState(), tmp_path / "cap")
+    assert "_io.py" in cap_rep["code_sha256"]
+    assert cap_rep["code_sha256"]["_io.py"] == _io.sha256_bytes((SRC / "_io.py").read_bytes())
+
+    circ_rep = circular_loop_view.save_snapshot(
+        circular_loop_magnetism.CircularLoopState(), tmp_path / "circ"
+    )
+    assert "_io.py" in circ_rep["source_code_sha256"]
+    assert circ_rep["source_code_sha256"]["_io.py"] == _io.sha256_bytes((SRC / "_io.py").read_bytes())
+
+    rect_rep = rectangular_loop_view.save_snapshot(
+        rectangular_loop_torque.RectangularLoopState(), tmp_path / "rect"
+    )
+    assert "_io.py" in rect_rep["source_code_sha256"]
+    assert rect_rep["source_code_sha256"]["_io.py"] == _io.sha256_bytes((SRC / "_io.py").read_bytes())
+
+    wire_rep = wire_view.save_snapshot(wire_magnetism.WireState(), tmp_path / "wire")
+    for name in ("_io.py", "_validation.py", "_precision.py"):
+        assert name in wire_rep["source_code_sha256"]
+        assert wire_rep["source_code_sha256"][name] == _io.sha256_bytes((SRC / name).read_bytes())

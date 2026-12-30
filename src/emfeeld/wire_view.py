@@ -233,7 +233,8 @@ def save_snapshot(authored: WireState, destination, *, lesson=None, current_stat
             arc_weights_m=data.arc_weights_m,
             loop_display_xyz=data.loop_display_xyz,
             B_arrow_display_vectors=data.arrow_display_vectors)
-        code_files=('wire_magnetism.py','wire_presentation.py','wire_view.py')
+        code_files=('wire_magnetism.py','wire_presentation.py','wire_view.py',
+                    '_io.py','_validation.py','_precision.py')
         codes={f:_sha((Path(__file__).parent/f).read_bytes()) for f in code_files}
         report={'model':'ideal_infinite_straight_current_wire',
                 'original_input_sha256':_sha(original_bytes),

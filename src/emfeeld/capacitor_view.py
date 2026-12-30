@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-import json
 import platform
 from pathlib import Path
 import math
@@ -242,7 +241,7 @@ def save_snapshot(state,output,*,lesson=None,source_bytes=None):
                 'screenshot':None,'teacher_usefulness':'not_evaluated',
                 'original_exam_question':'not_claimed',
                 'code_sha256':{name:_sha((Path(__file__).parent/name).read_bytes())
-                    for name in ('capacitor_lesson.py','capacitor_presentation.py','capacitor_view.py')}}
+                    for name in ('capacitor_lesson.py','capacitor_presentation.py','capacitor_view.py','_io.py')}}
         if lesson is not None:
             lesson.plot.render()
             im=lesson.plot.screenshot(str(output/'view.png'),return_img=True)
