@@ -13,9 +13,11 @@ Covers:
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1471,3 +1473,251 @@ def test_explore_r2_fixes_forged_metadata_aux_records_and_nits(tmp_path):
     }
     with pytest.raises(ValueError, match="must be an object, not null"):
         explore.validate_explore(bad_vpres_null)
+
+
+def test_explore_actionable_enum_errors_and_structural_preflight():
+    """Actionable enum hints and validate_explore structural-variant preflight."""
+    base_mag = {
+        "explore_version": 1,
+        "id": "mag_preflight",
+        "title": "Preflight checks",
+        "kind": "static_magnetic_field",
+        "provenance": _prov(),
+        "interpretation": _interp(),
+        "model": {
+            "sources": [
+                {
+                    "id": "w1",
+                    "type": "infinite_straight_wire",
+                    "origin_m": [0.0, 0.0, 0.0],
+                    "axis_direction": [0.0, 0.0, 1.0],
+                    "current_A": 1.0,
+                }
+            ]
+        },
+        "observations": [{"id": "b1", "type": "magnetic_field", "position_m": [1.0, 0.0, 0.0]}],
+    }
+
+    # Unknown provenance origin lists allowed top-level literal origins
+    bad_origin = deepcopy(base_mag)
+    bad_origin["provenance"]["origin"] = "textbook_label"
+    with pytest.raises(ValueError, match=r"allowed values:.*illustrative_choice"):
+        explore.validate_explore(bad_origin)
+
+    # Unknown interpretation scenario_intent lists allowed intents
+    bad_intent = deepcopy(base_mag)
+    bad_intent["interpretation"]["scenario_intent"] = "custom_intent"
+    with pytest.raises(ValueError, match=r"allowed values:.*illustrative_exploration"):
+        explore.validate_explore(bad_intent)
+
+    # Unsupported kind lists allowed kinds
+    bad_kind = {**base_mag, "kind": "dielectric_slab"}
+    with pytest.raises(ValueError, match=r"allowed kinds:.*conducting_cavity"):
+        explore.validate_explore(bad_kind)
+
+    # Unsupported variant operation lists allowed operations
+    bad_op = {
+        **base_mag,
+        "variants": [
+            {
+                "id": "v1",
+                "scenario_intent": "teacher_hypothesis",
+                "changes": [
+                    {
+                        "operation": "edit_source",
+                        "category": "component_property",
+                        "target_id": "w1",
+                        "expected_role": "source",
+                    }
+                ],
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match=r"allowed operations:.*replace_property.*add_source"):
+        explore.validate_explore(bad_op)
+
+    # Invalid replace_property category lists allowed categories
+    bad_rep_cat = {
+        **base_mag,
+        "variants": [
+            {
+                "id": "v1",
+                "scenario_intent": "teacher_hypothesis",
+                "changes": [
+                    {
+                        "operation": "replace_property",
+                        "category": "source_structure",
+                        "target_id": "w1",
+                        "expected_role": "source",
+                        "property": "current_A",
+                        "value": 2.0,
+                    }
+                ],
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match=r"replace_property category must be one of.*component_property"):
+        explore.validate_explore(bad_rep_cat)
+
+    # Structural add_source with wrong category, wrong role, extra 'id', or malformed source fails validate_explore
+    for bad_change, pattern in (
+        (
+            {
+                "operation": "add_source",
+                "category": "component_property",
+                "target_id": "w2",
+                "expected_role": "source",
+                "source": {
+                    "type": "infinite_straight_wire",
+                    "origin_m": [2.0, 0.0, 0.0],
+                    "axis_direction": [0.0, 0.0, 1.0],
+                    "current_A": 1.0,
+                },
+            },
+            r"requires category='structural_change'",
+        ),
+        (
+            {
+                "operation": "add_source",
+                "category": "structural_change",
+                "target_id": "w2",
+                "expected_role": "particle",
+                "source": {
+                    "type": "infinite_straight_wire",
+                    "origin_m": [2.0, 0.0, 0.0],
+                    "axis_direction": [0.0, 0.0, 1.0],
+                    "current_A": 1.0,
+                },
+            },
+            r"requires expected_role='source'",
+        ),
+        (
+            {
+                "operation": "add_source",
+                "category": "structural_change",
+                "target_id": "w2",
+                "expected_role": "source",
+                "source": {
+                    "id": "w2",
+                    "type": "infinite_straight_wire",
+                    "origin_m": [2.0, 0.0, 0.0],
+                    "axis_direction": [0.0, 0.0, 1.0],
+                    "current_A": 1.0,
+                },
+            },
+            r"add_source\.source must omit 'id'",
+        ),
+        (
+            {
+                "operation": "add_source",
+                "category": "structural_change",
+                "target_id": "w2",
+                "expected_role": "source",
+                "source": {"type": "infinite_straight_wire", "origin_m": [2.0, 0.0, 0.0]},
+            },
+            r"source requires",
+        ),
+        (
+            {
+                "operation": "add_particle",
+                "category": "structural_change",
+                "target_id": "p1",
+                "expected_role": "particle",
+                "particle": {
+                    "id": "p1",
+                    "mass_kg": 1.0,
+                    "charge_C": 1.0,
+                    "position_m": [0.0, 0.0, 0.0],
+                    "velocity_m_s": [1.0, 0.0, 0.0],
+                },
+            },
+            r"add_particle\.particle must omit 'id'",
+        ),
+        (
+            {
+                "operation": "add_particle",
+                "category": "structural_change",
+                "target_id": "p1",
+                "expected_role": "particle",
+                "particle": {
+                    "mass_kg": 1.0,
+                    "charge_C": 1.0,
+                    "position_m": [0.0, 0.0, 0.0],
+                    "velocity_m_s": [1.0, 0.0, 0.0],
+                },
+            },
+            r"do not contain test particles",
+        ),
+    ):
+        bad_struct = {
+            **base_mag,
+            "variants": [
+                {"id": "v_struct", "scenario_intent": "teacher_hypothesis", "changes": [bad_change]}
+            ],
+        }
+        with pytest.raises((ValueError, RevisionError), match=pattern):
+            explore.validate_explore(bad_struct)
+
+
+def test_explore_deep_windows_path_and_zero_leak_cleanup(tmp_path, monkeypatch):
+    """Deep paths (>260 chars for store/revisions/<sha256>) succeed and mid-run failures leave no partial dir."""
+    spec = {
+        "explore_version": 1,
+        "id": "deep_path_test",
+        "title": "Deep path and cleanup test",
+        "kind": "electric",
+        "provenance": _prov(),
+        "interpretation": _interp(),
+        "model": {"sources": [{"id": "q1", "type": "point", "center_m": [0, 0, 0], "charge_C": 1e-9}]},
+        "observations": [{"id": "e1", "type": "field", "position_m": [2, 0, 0]}],
+    }
+
+    # Build a deeply nested output path (>190 chars before store/revisions/<64-char-hash>/revision.json -> >280 chars)
+    deep_parent = tmp_path / ("segment_alpha_" * 4) / ("segment_beta_" * 4) / ("segment_gamma_" * 3)
+    deep_out = deep_parent / "explore_deep_out"
+    assert len(str(deep_out)) >= 190
+    rep = explore.run_explore(spec, deep_out)
+    assert rep["status"] == "complete"
+    verified = explore.inspect_explore(deep_out)
+    assert verified == rep
+
+    # Mid-run failure must remove the newly created unsealed output directory completely.
+    fail_out = tmp_path / "mid_run_fail"
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr(explore.model_runs, "execute", _boom)
+    with pytest.raises(OSError, match="simulated disk failure"):
+        explore.run_explore(spec, fail_out)
+    assert not fail_out.exists()
+
+    # Pre-existing directory must never be deleted when run_explore refuses it.
+    existing = tmp_path / "existing_keep"
+    existing.mkdir()
+    marker = existing / "keep.txt"
+    marker.write_text("preserve me", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        explore.run_explore(spec, existing)
+    assert marker.read_text(encoding="utf-8") == "preserve me"
+
+
+def test_explore_capabilities_enums_and_doc_templates_match_runtime():
+    """capabilities['explore_facade'] enums and docs/EXPLORE_FACADE_V1.md templates match live validate_explore."""
+    ef = capabilities.get_capabilities()["explore_facade"]
+    assert ef["provenance_schema"]["top_level_origins"] == list(explore._TOP_LEVEL_ORIGINS)
+    assert ef["provenance_schema"]["sweep_origins"] == list(explore._ALLOWED_SWEEP_ORIGINS)
+    assert ef["interpretation_schema"]["scenario_intents"] == list(explore.INTENTS)
+    assert ef["variant_schema"]["operations"] == list(explore._VARIANT_OPERATIONS)
+    assert ef["variant_schema"]["replace_property_categories"] == list(explore._REPLACE_PROPERTY_CATEGORIES)
+    assert ef["sweep_schema"]["scenario_intents"] == list(explore._ALLOWED_SWEEP_INTENTS)
+    assert set(ef["model_keys_by_kind"]) == set(explore.SUPPORTED_KINDS)
+
+    doc_path = Path(__file__).resolve().parents[1] / "docs" / "EXPLORE_FACADE_V1.md"
+    doc_text = doc_path.read_text(encoding="utf-8")
+    blocks = re.findall(r"```json\s*(\{.*?\})\s*```", doc_text, flags=re.DOTALL)
+    assert len(blocks) == 4
+    checks = [explore.validate_explore(json.loads(b)) for b in blocks]
+    assert [c["valid_schema"] for c in checks] == [True, True, True, True]
+    assert [c["runnable"] for c in checks] == [True, True, True, False]
+    assert len(checks[3]["blocking_reasons"]) == 2

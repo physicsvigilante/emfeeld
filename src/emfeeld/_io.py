@@ -3,7 +3,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+
+
+def windows_long_path(path: str | Path, *, threshold: int = 120) -> Path:
+    """Return a Win32 extended-length Path on Windows when the absolute path is long.
+
+    Uses ``os.path.abspath`` rather than ``Path.resolve`` so leaf symlinks retain
+    their symlink identity for downstream preflight checks (such as
+    ``protect_saved_evidence``). On non-Windows platforms returns ``Path(path)``.
+    """
+    p = Path(path)
+    if os.name != "nt":
+        return p
+    raw = str(p)
+    if raw.startswith("\\\\?\\"):
+        return p
+    abs_str = os.path.abspath(raw)
+    if abs_str.startswith("\\\\?\\"):
+        return Path(abs_str)
+    if len(abs_str) < threshold:
+        return p
+    if abs_str.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + abs_str[2:])
+    return Path("\\\\?\\" + abs_str)
 
 
 def sha256_bytes(data: bytes) -> str:
