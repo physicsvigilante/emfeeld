@@ -9,7 +9,6 @@ Use this index to separate **active guides and contracts** from **dated validati
 | Document | Purpose |
 |---|---|
 | [AUTHORING_WORKFLOW.md](AUTHORING_WORKFLOW.md) | End-to-end question-to-packet authoring, replay, and evidence rules. |
-| [AUTHORING_REPAIR.md](AUTHORING_REPAIR.md) | How to diagnose and repair authoring mistakes without hiding prior attempts. |
 | [CAPABILITIES.md](CAPABILITIES.md) | Machine-readable capability discovery (`python -m emfeeld capabilities`). |
 | [LLM_DIRECTED_EXPLORATION.md](LLM_DIRECTED_EXPLORATION.md) | Guiding principle for LLM-assisted physical exploration over reusable models. |
 | [QUESTION_FIRST_TRIAL_V1.md](QUESTION_FIRST_TRIAL_V1.md) | Question-first hash-lock protocol and strict measurement-coverage checks. |
@@ -77,10 +76,9 @@ Use this index to separate **active guides and contracts** from **dated validati
 | Document | Purpose |
 |---|---|
 | [RENDERER_NEUTRAL_VISUALIZATION_V1.md](RENDERER_NEUTRAL_VISUALIZATION_V1.md) | Renderer-neutral snapshot boundary separating SI physics data from PyVista/Three.js. |
-| [PLAYBACK.md](PLAYBACK.md) | Recorded-trajectory playback controls and non-re-solving guarantees. |
-| [PARTICLE_VISIBILITY.md](PARTICLE_VISIBILITY.md) | Particle marker visibility diagnostics and guarantees. |
+| [PLAYBACK.md](PLAYBACK.md) | Recorded-trajectory playback controls and non-re-solving guarantees (also includes a dated 2026-11-13 PR #1 evidence log). |
+| [PARTICLE_VISIBILITY.md](PARTICLE_VISIBILITY.md) | Slice-opacity and particle-visibility diagnostics (its 28 px point-marker spec was superseded by `POLYGONAL_PARTICLE_MARKERS.md`). |
 | [POLYGONAL_PARTICLE_MARKERS.md](POLYGONAL_PARTICLE_MARKERS.md) | Polygonal sphere markers replacing backend-fragile point sprites. |
-| [VIEWER_QUALIFICATION.md](VIEWER_QUALIFICATION.md) | Real PyVista offscreen viewer qualification scope vs. manual desktop acceptance. |
 | [GAUSS_LAW_LESSON_V1.md](GAUSS_LAW_LESSON_V1.md) | Gauss 3D V1 lesson (signed cube flux, sampled sphere). |
 | [GAUSS_LAW_LESSON_V2.md](GAUSS_LAW_LESSON_V2.md) | Gauss 3D V2 lesson separating prepared physics data from rendering ([GAUSS_V2_TRY_IT.md](GAUSS_V2_TRY_IT.md)). |
 | [CONDUCTOR_CAVITY_LESSON_V1.md](CONDUCTOR_CAVITY_LESSON_V1.md) | Standalone single-charge conductor cavity 3D lesson. |
@@ -97,6 +95,6 @@ Use this index to separate **active guides and contracts** from **dated validati
 
 These documents preserve dated snapshots, original caveats, and historical evidence. They are retained verbatim for auditability and are **not** standing specifications or overrides of current contracts:
 
-- **Audits & Governance Records:** [PROJECT_AUDIT_2026_11_17.md](PROJECT_AUDIT_2026_11_17.md), [CHAT_WORKFLOW_DECISION.md](CHAT_WORKFLOW_DECISION.md), [CORRECTION_R1_R2.md](CORRECTION_R1_R2.md), [MODEL_IDENTITY_REVISIONS_V1_REVIEW.md](MODEL_IDENTITY_REVISIONS_V1_REVIEW.md), [INVESTIGATION_SWEEPS_V1_RELEASE_AUDIT.md](INVESTIGATION_SWEEPS_V1_RELEASE_AUDIT.md)
+- **Audits, Repair & Governance Records:** [PROJECT_AUDIT_2026_11_17.md](PROJECT_AUDIT_2026_11_17.md), [CHAT_WORKFLOW_DECISION.md](CHAT_WORKFLOW_DECISION.md), [CORRECTION_R1_R2.md](CORRECTION_R1_R2.md), [AUTHORING_REPAIR.md](AUTHORING_REPAIR.md) (2026-11-14 PR #1 defect-repair and validation report), [MODEL_IDENTITY_REVISIONS_V1_REVIEW.md](MODEL_IDENTITY_REVISIONS_V1_REVIEW.md), [INVESTIGATION_SWEEPS_V1_RELEASE_AUDIT.md](INVESTIGATION_SWEEPS_V1_RELEASE_AUDIT.md)
 - **Historical Demonstrations & Non-Blind Rehearsals:** [PHYSICS_DEMONSTRATION_V1.md](PHYSICS_DEMONSTRATION_V1.md), [NASA_ION_PUBLIC_REHEARSAL_V0.md](NASA_ION_PUBLIC_REHEARSAL_V0.md), [TEACHER_TASK_EVIDENCE_TRANSFER_V1.md](TEACHER_TASK_EVIDENCE_TRANSFER_V1.md)
-- **Dated Validation Reports & Snapshots:** [VALIDATION.md](VALIDATION.md), [CAPABILITIES_VALIDATION.md](CAPABILITIES_VALIDATION.md), [OBSERVATIONS_VALIDATION.md](OBSERVATIONS_VALIDATION.md), [TRAJECTORY_OBSERVATIONS_VALIDATION.md](TRAJECTORY_OBSERVATIONS_VALIDATION.md), [PLANE_EVENTS_VALIDATION.md](PLANE_EVENTS_VALIDATION.md), [RADIAL_EVENTS_VALIDATION.md](RADIAL_EVENTS_VALIDATION.md), [TURNING_EVENTS_VALIDATION.md](TURNING_EVENTS_VALIDATION.md), [REST_LAUNCH_TURNING_VALIDATION.md](REST_LAUNCH_TURNING_VALIDATION.md), [TEACHING_STUDIES_VALIDATION.md](TEACHING_STUDIES_VALIDATION.md), [MODEL_REVISIONS_VALIDATION.md](MODEL_REVISIONS_VALIDATION.md), [NATIVE_MODEL_WORKFLOW_VALIDATION.md](NATIVE_MODEL_WORKFLOW_VALIDATION.md), [PARTICLE_STRUCTURAL_REVISIONS_V1_VALIDATION.md](PARTICLE_STRUCTURAL_REVISIONS_V1_VALIDATION.md), [viewer_evidence_20261113.json](viewer_evidence_20261113.json)
+- **Dated Validation Reports & Snapshots:** [VALIDATION.md](VALIDATION.md), [CAPABILITIES_VALIDATION.md](CAPABILITIES_VALIDATION.md), [OBSERVATIONS_VALIDATION.md](OBSERVATIONS_VALIDATION.md), [TRAJECTORY_OBSERVATIONS_VALIDATION.md](TRAJECTORY_OBSERVATIONS_VALIDATION.md), [PLANE_EVENTS_VALIDATION.md](PLANE_EVENTS_VALIDATION.md), [RADIAL_EVENTS_VALIDATION.md](RADIAL_EVENTS_VALIDATION.md), [TURNING_EVENTS_VALIDATION.md](TURNING_EVENTS_VALIDATION.md), [REST_LAUNCH_TURNING_VALIDATION.md](REST_LAUNCH_TURNING_VALIDATION.md), [TEACHING_STUDIES_VALIDATION.md](TEACHING_STUDIES_VALIDATION.md), [MODEL_REVISIONS_VALIDATION.md](MODEL_REVISIONS_VALIDATION.md), [NATIVE_MODEL_WORKFLOW_VALIDATION.md](NATIVE_MODEL_WORKFLOW_VALIDATION.md), [PARTICLE_STRUCTURAL_REVISIONS_V1_VALIDATION.md](PARTICLE_STRUCTURAL_REVISIONS_V1_VALIDATION.md), [VIEWER_QUALIFICATION.md](VIEWER_QUALIFICATION.md) (2026-11-13 PR #1 PyVista qualification log, paired with [viewer_evidence_20261113.json](viewer_evidence_20261113.json))
