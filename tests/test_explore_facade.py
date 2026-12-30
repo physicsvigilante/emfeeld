@@ -1139,8 +1139,15 @@ def test_explore_r1_fixes_inspect_explore_deep_tamper_hardening(tmp_path):
     shutil.copytree(good, ta)
     shutil.rmtree(ta / "baseline/native")
     (ta / "baseline/mapping.json").unlink()
-    bsum = decode((ta / "baseline/summary.json").read_bytes())
-    bsum.update(status="rejected", execution_complete=False, code="forged", reason="FORGED")
+    bsum_orig = decode((ta / "baseline/summary.json").read_bytes())
+    bsum = {
+        "status": "rejected",
+        "execution_complete": False,
+        "request_statuses": {},
+        "evaluation": bsum_orig["evaluation"],
+        "code": "forged",
+        "reason": "FORGED",
+    }
     (ta / "baseline/summary.json").write_bytes(encode(bsum))
     _reseal(ta / "baseline")
     shutil.rmtree(ta / "variants")
@@ -1255,3 +1262,212 @@ def test_explore_r1_fixes_inspect_explore_deep_tamper_hardening(tmp_path):
     _reseal(tf)
     with pytest.raises(RevisionError, match="malformed implementation_sha256"):
         explore.inspect_explore(tf)
+
+
+def test_explore_r2_fixes_forged_metadata_aux_records_and_nits(tmp_path):
+    from emfeeld.model_revisions import sha256 as _sha256
+
+    base_spec = {
+        "explore_version": 1,
+        "id": "r2-hardening",
+        "title": "Round 2 integrity hardening",
+        "kind": "electric",
+        "provenance": _prov(),
+        "interpretation": _interp(),
+        "model": {"sources": [{"id": "q1", "type": "point", "center_m": [0, 0, 0], "charge_C": 1e-9}]},
+        "observations": [{"id": "e1", "type": "field", "position_m": [2, 0, 0]}],
+        "variants": [
+            {
+                "id": "v_ok",
+                "scenario_intent": "teacher_hypothesis",
+                "changes": [
+                    {
+                        "operation": "replace_property",
+                        "category": "component_property",
+                        "target_id": "q1",
+                        "expected_role": "source",
+                        "property": "charge_C",
+                        "value": 2e-9,
+                    }
+                ],
+            },
+            {
+                "id": "v_part",
+                "scenario_intent": "teacher_hypothesis",
+                "changes": [
+                    {
+                        "operation": "replace_property",
+                        "category": "component_property",
+                        "target_id": "q1",
+                        "expected_role": "source",
+                        "property": "center_m",
+                        "value": [2.0, 0.0, 0.0],
+                    }
+                ],
+            },
+        ],
+        "sweeps": [
+            {
+                "id": "sw1",
+                "target_id": "q1",
+                "expected_role": "source",
+                "category": "component_property",
+                "property": "charge_C",
+                "values": [3e-9],
+                "scenario_intent": "teacher_hypothesis",
+            }
+        ],
+    }
+    good = tmp_path / "good"
+    explore.run_explore(base_spec, good)
+
+    # R2-P1-1 (1): Forged sweep member reason on a complete member
+    t_sw_r = tmp_path / "t_sw_r"
+    shutil.copytree(good, t_sw_r)
+    sws = decode((t_sw_r / "sweeps/sw1/summary.json").read_bytes())
+    sws["members"][0]["reason"] = "FORGED COMPLETE REASON"
+    (t_sw_r / "sweeps/sw1/summary.json").write_bytes(encode(sws))
+    rep = decode((t_sw_r / "explore_report.json").read_bytes())
+    rep["sweeps"][0]["members"][0]["reason"] = "FORGED COMPLETE REASON"
+    (t_sw_r / "explore_report.json").write_bytes(encode(rep))
+    _reseal(t_sw_r / "sweeps/sw1")
+    _reseal(t_sw_r)
+    with pytest.raises(RevisionError, match="unexpected reason"):
+        explore.inspect_explore(t_sw_r)
+
+    # R2-P1-1 (2): Rejected baseline forged render_ready: true
+    rej_spec = {
+        **{k: v for k, v in base_spec.items() if k not in ("variants", "sweeps")},
+        "id": "r2-rej-base",
+        "interpretation": _interp(unresolved=[{"description": "q unknown", "affects": "static"}]),
+    }
+    rej_good = tmp_path / "rej_good"
+    explore.run_explore(rej_spec, rej_good)
+    t_rr = tmp_path / "t_rr"
+    shutil.copytree(rej_good, t_rr)
+    bs = decode((t_rr / "baseline/summary.json").read_bytes())
+    bs["render_ready"] = True
+    (t_rr / "baseline/summary.json").write_bytes(encode(bs))
+    _reseal(t_rr / "baseline")
+    rep_rr = decode((t_rr / "explore_report.json").read_bytes())
+    rep_rr["baseline"]["render_ready"] = True
+    (t_rr / "explore_report.json").write_bytes(encode(rep_rr))
+    _reseal(t_rr)
+    with pytest.raises(RevisionError, match="unexpected keys or values"):
+        explore.inspect_explore(t_rr)
+
+    # R2-P1-1 (3): Complete baseline forged code/reason
+    t_bc = tmp_path / "t_bc"
+    shutil.copytree(good, t_bc)
+    bs2 = decode((t_bc / "baseline/summary.json").read_bytes())
+    bs2["code"] = "FORGED_CODE"
+    bs2["reason"] = "FORGED_REASON"
+    (t_bc / "baseline/summary.json").write_bytes(encode(bs2))
+    _reseal(t_bc / "baseline")
+    _reseal(t_bc)
+    with pytest.raises(RevisionError, match="must not carry code or reason"):
+        explore.inspect_explore(t_bc)
+
+    # R2-P1-1 (4): Partial variant forged reason
+    t_vp = tmp_path / "t_vp"
+    shutil.copytree(good, t_vp)
+    vs = decode((t_vp / "variants/v_part/apply/run/summary.json").read_bytes())
+    vs["reason"] = "FORGED VARIANT PARTIAL REASON"
+    (t_vp / "variants/v_part/apply/run/summary.json").write_bytes(encode(vs))
+    _reseal(t_vp / "variants/v_part/apply/run")
+    (t_vp / "variants/v_part/apply/calculation.json").write_bytes(encode(vs))
+    vo = decode((t_vp / "variants/v_part/apply/outcome.json").read_bytes())
+    vo["calculation"] = vs
+    (t_vp / "variants/v_part/apply/outcome.json").write_bytes(encode(vo))
+    _reseal(t_vp)
+    with pytest.raises(RevisionError, match="must not carry code or reason"):
+        explore.inspect_explore(t_vp)
+
+    # R2-P2-1 (1): Forged decision.json semantic fields (qualification/numerical_work)
+    t_dec = tmp_path / "t_dec"
+    shutil.copytree(good, t_dec)
+    for p in (
+        t_dec / "variants/v_ok/apply/decision.json",
+        t_dec / "store/proposals" / _sha256(b"var-v_ok") / "decision.json",
+    ):
+        d = decode(p.read_bytes())
+        d["qualification"] = "CERTIFIED_TRUTH"
+        p.write_bytes(encode(d))
+    o_dec = decode((t_dec / "variants/v_ok/apply/outcome.json").read_bytes())
+    o_dec["decision"]["qualification"] = "CERTIFIED_TRUTH"
+    (t_dec / "variants/v_ok/apply/outcome.json").write_bytes(encode(o_dec))
+    _reseal(t_dec)
+    with pytest.raises(RevisionError, match="decision disagrees with derived revision"):
+        explore.inspect_explore(t_dec)
+
+    # R2-P2-1 (2): Forged store/proposals/*/pending.json and store/model.json extra key
+    t_pend = tmp_path / "t_pend"
+    shutil.copytree(good, t_pend)
+    (t_pend / "store/proposals" / _sha256(b"var-v_ok") / "pending.json").write_bytes(
+        encode({"forged": True, "status": "accepted"})
+    )
+    _reseal(t_pend)
+    with pytest.raises(RevisionError, match="disagrees with store proposal record"):
+        explore.inspect_explore(t_pend)
+
+    t_mod = tmp_path / "t_mod"
+    shutil.copytree(good, t_mod)
+    minfo = decode((t_mod / "store/model.json").read_bytes())
+    minfo["injected"] = "payload"
+    (t_mod / "store/model.json").write_bytes(encode(minfo))
+    _reseal(t_mod)
+    with pytest.raises(RevisionError, match="model.json"):
+        explore.inspect_explore(t_mod)
+
+    # R2-P2-1 (3): Forged sweeps/sw1/started.json and inputs/template.json
+    t_sw_aux = tmp_path / "t_sw_aux"
+    shutil.copytree(good, t_sw_aux)
+    (t_sw_aux / "sweeps/sw1/started.json").write_bytes(encode({"forged": True}))
+    _reseal(t_sw_aux / "sweeps/sw1")
+    _reseal(t_sw_aux)
+    with pytest.raises(RevisionError, match="started.json disagrees"):
+        explore.inspect_explore(t_sw_aux)
+
+    # R2-P2-1 (4): Stray file inside baseline/ run directory
+    t_stray = tmp_path / "t_stray"
+    shutil.copytree(good, t_stray)
+    (t_stray / "baseline/evil.txt").write_text("planted", encoding="utf-8")
+    _reseal(t_stray / "baseline")
+    _reseal(t_stray)
+    with pytest.raises(RevisionError, match="unexpected top-level files"):
+        explore.inspect_explore(t_stray)
+
+    # Nit A: Non-string category/property rejected in validate_explore
+    bad_prop = {
+        **base_spec,
+        "variants": [
+            {
+                "id": "bad_p",
+                "scenario_intent": "teacher_hypothesis",
+                "changes": [
+                    {
+                        "operation": "replace_property",
+                        "category": "component_property",
+                        "target_id": "q1",
+                        "expected_role": "source",
+                        "property": ["charge_C"],
+                        "value": 2e-9,
+                    }
+                ],
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match="change.property"):
+        explore.validate_explore(bad_prop)
+
+    # Nit B: Explicit JSON null on optional top-level keys and variant presentation rejected
+    for null_key in ("analysis", "presentation", "variants", "sweeps"):
+        bad_null = {**base_spec, null_key: None}
+        with pytest.raises(ValueError, match="must not be null"):
+            explore.validate_explore(bad_null)
+    bad_vpres_null = {
+        **base_spec,
+        "variants": [{**base_spec["variants"][0], "presentation": None}],
+    }
+    with pytest.raises(ValueError, match="must be an object, not null"):
+        explore.validate_explore(bad_vpres_null)

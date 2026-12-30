@@ -481,6 +481,9 @@ def _validate_variant_change(change: Any) -> None:
     else:
         exact_keys(change, common, ("expected_particle", "provenance"))
     identifier(change["target_id"])
+    text(change["category"], "change.category")
+    if op == "replace_property":
+        text(change["property"], "change.property")
     if change["expected_role"] not in ("source", "particle"):
         raise ValueError("change.expected_role must be 'source' or 'particle'")
     if "provenance" in change:
@@ -511,6 +514,8 @@ def _validate_variants_schema(raw_variants: Any, *, inherited_bounds: list[float
         if "provenance" in var:
             _validate_provenance(var["provenance"], allow_unknown_or_computed=True)
         if "presentation" in var:
+            if var["presentation"] is None:
+                raise ValueError(f"variant '{vid}' presentation must be an object, not null")
             vpres, _ = _compile_presentation(
                 var["presentation"], f"pres_{vid}", default_bounds=inherited_bounds
             )
@@ -658,6 +663,10 @@ def _compile_spec(parsed: dict) -> dict[str, Any]:
     obs = parsed["observations"]
     if not isinstance(obs, list) or not obs:
         raise ValueError("observations must be a nonempty array")
+
+    for opt_key in ("analysis", "presentation", "variants", "sweeps"):
+        if opt_key in parsed and parsed[opt_key] is None:
+            raise ValueError(f"'{opt_key}' must not be null; omit it to use defaults")
 
     analysis, analysis_defaults = _compile_analysis(kind, parsed.get("analysis"))
     defaults_applied.update(analysis_defaults)
@@ -1079,25 +1088,94 @@ def _is_complete_comparison(cmp_doc: dict, requested_ids: list[str]) -> bool:
     )
 
 
-def _verify_rejected_run(
+_EXPECTED_EVALUATION = {
+    "interpretation_fidelity": "author recorded; not automatically certified",
+    "physical_correctness": "see native diagnostics and applicable reference checks",
+    "simulation_coverage": "explicit per-analysis and per-request outcomes",
+    "educational_usefulness": "awaiting teacher task feedback",
+    "textbook_answer_completeness": "optional; not graded",
+}
+_REJECTED_RUN_ENTRIES = {
+    "analysis.json",
+    "integrity.json",
+    "investigation.json",
+    "presentation.json",
+    "reference.json",
+    "revision.json",
+    "run.json",
+    "summary.json",
+}
+_EXECUTED_RUN_ENTRIES = _REJECTED_RUN_ENTRIES | {"mapping.json", "native"}
+
+
+def _expected_pending(proposal_id: str, prop_bytes: bytes) -> dict[str, Any]:
+    return {
+        "proposal_id": proposal_id,
+        "proposal_sha256": sha256(prop_bytes),
+        "status": "pending",
+        "numerical_work": "not_run",
+    }
+
+
+def _expected_decision(
+    proposal_id: str,
+    prop_bytes: bytes,
+    *,
+    accepted_ref: dict | None = None,
+    exc: Exception | None = None,
+) -> dict[str, Any]:
+    base = {
+        "proposal_id": proposal_id,
+        "proposal_sha256": sha256(prop_bytes),
+        "numerical_work": "not_run",
+    }
+    if accepted_ref is not None:
+        return {
+            **base,
+            "status": "accepted",
+            "reference": accepted_ref,
+            "qualification": "construction_only",
+            "plan": "rebuild_existing_source_assembly; revalidate_each_analysis; fresh_numerical_results",
+        }
+    return {
+        **base,
+        "status": "no_op" if getattr(exc, "code", "") == "no_op" else "rejected",
+        "code": getattr(exc, "code", "invalid_proposal"),
+        "reason": str(exc),
+    }
+
+
+def _verify_run_dir_and_summary(
     run_dir: Path, revision: dict, inv: dict, ana: dict, pres: dict, summary: dict
 ) -> None:
-    """Confirm a run recorded as status=='rejected' genuinely fails native lowering."""
-    if summary.get("execution_complete") is not False:
-        raise RevisionError("explore_integrity", "rejected run must have execution_complete=False")
-    if (run_dir / "native").exists() or (run_dir / "mapping.json").exists():
-        raise RevisionError("explore_integrity", "rejected run must not contain native/ or mapping.json")
-    try:
-        model_runs.lower(revision, inv, ana, pres)
-    except (RevisionError, ValueError) as exc:
-        exp_code = getattr(exc, "code", "invalid_analysis")
-        if summary.get("code") != exp_code or summary.get("reason") != str(exc):
-            raise RevisionError(
-                "explore_integrity",
-                f"rejected run code/reason disagrees with native lowering ({exp_code}: {exc})",
-            ) from exc
+    """Enforce exact run directory inventory and strict summary keys/status semantics."""
+    status = summary.get("status")
+    if status == "rejected":
+        if {p.name for p in run_dir.iterdir()} != _REJECTED_RUN_ENTRIES:
+            raise RevisionError("explore_integrity", f"rejected run '{run_dir.name}' has unexpected top-level files")
+        if (
+            set(summary) != {"status", "execution_complete", "request_statuses", "evaluation", "code", "reason"}
+            or summary.get("execution_complete") is not False
+            or summary.get("request_statuses") != {}
+            or not _exact_json_equal(summary.get("evaluation"), _EXPECTED_EVALUATION)
+        ):
+            raise RevisionError("explore_integrity", "rejected run summary.json has unexpected keys or values")
+        try:
+            model_runs.lower(revision, inv, ana, pres)
+        except (RevisionError, ValueError) as exc:
+            exp_code = getattr(exc, "code", "invalid_analysis")
+            if summary.get("code") != exp_code or summary.get("reason") != str(exc):
+                raise RevisionError(
+                    "explore_integrity",
+                    f"rejected run code/reason disagrees with native lowering ({exp_code}: {exc})",
+                ) from exc
+        else:
+            raise RevisionError("explore_integrity", "run recorded as rejected actually passes native lowering")
     else:
-        raise RevisionError("explore_integrity", "run recorded as rejected actually passes native lowering")
+        if {p.name for p in run_dir.iterdir()} != _EXECUTED_RUN_ENTRIES:
+            raise RevisionError("explore_integrity", f"executed run '{run_dir.name}' has unexpected top-level files")
+        if "code" in summary or "reason" in summary:
+            raise RevisionError("explore_integrity", f"non-rejected run '{run_dir.name}' must not carry code or reason")
 
 
 def _expected_apply_report_bytes(outcome: dict) -> bytes:
@@ -1713,9 +1791,14 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
     store_dir = root / "store"
     store = ModelStore(store_dir)
     root_ref = store.info["root"]
+    expected_store_info = {
+        "model_id": compiled["id"],
+        "root": root_ref,
+        "source_sha256": sha256(expected_compiled_bytes["source.json"]),
+        "import_sha256": sha256(expected_compiled_bytes["assignment.json"]),
+    }
     if (
-        store.info.get("source_sha256") != sha256(expected_compiled_bytes["source.json"])
-        or store.info.get("import_sha256") != sha256(expected_compiled_bytes["assignment.json"])
+        not _exact_json_equal(store.info, expected_store_info)
         or not (store_dir / "original.json").is_file()
         or (store_dir / "original.json").read_bytes() != expected_compiled_bytes["source.json"]
         or not (store_dir / "import.json").is_file()
@@ -1735,15 +1818,14 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
     for fname in ("investigation.json", "analysis.json", "presentation.json"):
         if (base_dir / fname).read_bytes() != expected_compiled_bytes[fname]:
             raise RevisionError("explore_integrity", f"baseline/{fname} disagrees with compiled/{fname}")
-    if base_sum.get("status") == "rejected":
-        _verify_rejected_run(
-            base_dir,
-            root_revision,
-            compiled["investigation"],
-            compiled["analysis"],
-            compiled["presentation"],
-            base_sum,
-        )
+    _verify_run_dir_and_summary(
+        base_dir,
+        root_revision,
+        compiled["investigation"],
+        compiled["analysis"],
+        compiled["presentation"],
+        base_sum,
+    )
     base_obs = _extract_run_observations(base_dir, base_rev, base_val)
     expected_baseline: dict[str, Any] = {
         "status": base_sum["status"],
@@ -1844,12 +1926,18 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                 decision = decode((apply_dir / "decision.json").read_bytes())
                 if not _exact_json_equal(outcome.get("decision"), decision):
                     raise RevisionError("explore_integrity", f"variant '{vid}' outcome decision disagrees with decision.json")
-                prop_hash = sha256(f"var-{vid}".encode())
+                prop_id = f"var-{vid}"
+                prop_hash = sha256(prop_id.encode())
                 expected_proposal_dirs.add(prop_hash)
                 store_prop_dir = store_dir / "proposals" / prop_hash
                 if (
                     not (store_prop_dir / "proposal.json").is_file()
                     or (store_prop_dir / "proposal.json").read_bytes() != exp_prop_bytes
+                    or not (store_prop_dir / "pending.json").is_file()
+                    or not _exact_json_equal(
+                        decode((store_prop_dir / "pending.json").read_bytes()),
+                        _expected_pending(prop_id, exp_prop_bytes),
+                    )
                     or not _exact_json_equal(decode((store_prop_dir / "decision.json").read_bytes()), decision)
                 ):
                     raise RevisionError("explore_integrity", f"variant '{vid}' apply decision disagrees with store proposal record")
@@ -1867,7 +1955,8 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
 
                 child_sum: dict | None = None
                 if expected_child is not None:
-                    if decision.get("status") != "accepted" or decision.get("reference") != expected_child_ref:
+                    exp_decision = _expected_decision(prop_id, exp_prop_bytes, accepted_ref=expected_child_ref)
+                    if not _exact_json_equal(decision, exp_decision):
                         raise RevisionError("explore_integrity", f"variant '{vid}' decision disagrees with derived revision")
                     expected_revision_dirs.add(prop_hash)
                     stored_child, _ = store.read(expected_child_ref)
@@ -1878,7 +1967,7 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                     child_run, child_rev, child_sum, _ = model_runs.inspect_run(
                         child_run_dir, expected_reference=expected_child_ref
                     )
-                    if child_run.get("run_id") != f"var-{vid}" or not _exact_json_equal(child_rev, expected_child):
+                    if child_run.get("run_id") != prop_id or not _exact_json_equal(child_rev, expected_child):
                         raise RevisionError("explore_integrity", f"variant '{vid}' executed revision disagrees with proposal")
                     for fname, exp_b in (
                         ("investigation.json", expected_compiled_bytes["investigation.json"]),
@@ -1887,30 +1976,22 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                     ):
                         if (child_run_dir / fname).read_bytes() != exp_b:
                             raise RevisionError("explore_integrity", f"variant '{vid}' run/{fname} disagrees with apply inputs")
-                    if child_sum.get("status") == "rejected":
-                        _verify_rejected_run(
-                            child_run_dir,
-                            expected_child,
-                            compiled["investigation"],
-                            compiled["analysis"],
-                            exp_vpres,
-                            child_sum,
-                        )
+                    _verify_run_dir_and_summary(
+                        child_run_dir,
+                        expected_child,
+                        compiled["investigation"],
+                        compiled["analysis"],
+                        exp_vpres,
+                        child_sum,
+                    )
                     expected_outcome_status = "complete" if child_sum["execution_complete"] else "incomplete"
                     if outcome.get("status") != expected_outcome_status:
                         raise RevisionError("explore_integrity", f"variant '{vid}' outcome status disagrees with child run")
                 else:
-                    exp_dec_status = "no_op" if getattr(derive_exc, "code", "") == "no_op" else "rejected"
-                    exp_dec_code = getattr(derive_exc, "code", "invalid_proposal")
-                    exp_dec_reason = str(derive_exc)
-                    if (
-                        decision.get("status") != exp_dec_status
-                        or decision.get("code") != exp_dec_code
-                        or decision.get("reason") != exp_dec_reason
-                        or decision.get("reference") is not None
-                    ):
+                    exp_decision = _expected_decision(prop_id, exp_prop_bytes, exc=derive_exc)
+                    if not _exact_json_equal(decision, exp_decision):
                         raise RevisionError("explore_integrity", f"variant '{vid}' rejection decision disagrees with native revision rules")
-                    if outcome.get("status") != exp_dec_status or (apply_dir / "run").exists():
+                    if outcome.get("status") != exp_decision["status"] or (apply_dir / "run").exists():
                         raise RevisionError("explore_integrity", f"rejected variant '{vid}' has unexpected run or outcome status")
 
                 _verify_apply_artifacts(
@@ -2013,10 +2094,48 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                 if {p.name for p in sw_dir.iterdir()} != expected_sw_top:
                     raise RevisionError("explore_integrity", f"sweep '{sid}' has unexpected top-level entries")
                 sw_report = sweeps.inspect_sweep(sw_dir)
-                if sw_report.get("parent") != root_ref or sw_report.get("id") != sid:
-                    raise RevisionError("explore_integrity", f"sweep '{sid}' parent or id disagrees with explore root")
+                expected_sw_template = {
+                    "run_id": "baseline",
+                    "reference": root_ref,
+                    "root_reference": root_ref,
+                    "integrity_sha256": sha256((base_dir / "integrity.json").read_bytes()),
+                    "settings_sha256": {
+                        k: sha256(expected_compiled_bytes[k])
+                        for k in ("investigation.json", "analysis.json", "presentation.json")
+                    },
+                    "reuse": "settings only; fresh calculations, no inherited numerical pass",
+                }
+                if not _exact_json_equal(decode((sw_dir / "inputs/template.json").read_bytes()), expected_sw_template):
+                    raise RevisionError("explore_integrity", f"sweep '{sid}' inputs/template.json disagrees with baseline settings")
+                expected_sw_started = {
+                    "status": "started",
+                    "sweep_version": 1,
+                    "input_sha256": {p.name: sha256(p.read_bytes()) for p in (sw_dir / "inputs").iterdir()},
+                    "meaning": "A completed summary and inventory, not this started marker, establishes completion.",
+                }
+                if not _exact_json_equal(decode((sw_dir / "started.json").read_bytes()), expected_sw_started):
+                    raise RevisionError("explore_integrity", f"sweep '{sid}' started.json disagrees with sweep inputs")
+                if (
+                    type(sw_report.get("sweep_version")) is not int
+                    or sw_report["sweep_version"] != 1
+                    or sw_report.get("parent") != root_ref
+                    or sw_report.get("id") != sid
+                    or not _exact_json_equal(sw_report.get("template"), expected_sw_template)
+                    or sw_report.get("scope") != "separate stationary prescribed scenarios, not time evolution between variants"
+                    or sw_report.get("verification") != "existing native numerical checks; no independent review or classroom claim"
+                ):
+                    raise RevisionError("explore_integrity", f"sweep '{sid}' summary metadata disagrees with explore root")
                 if sw_report.get("baseline", {}).get("status") != "complete":
                     raise RevisionError("explore_integrity", f"sweep '{sid}' baseline disagrees with complete explore baseline")
+                _, _, sw_base_sum, _ = model_runs.inspect_run(sw_dir / "baseline", expected_reference=root_ref)
+                _verify_run_dir_and_summary(
+                    sw_dir / "baseline",
+                    root_revision,
+                    compiled["investigation"],
+                    compiled["analysis"],
+                    compiled["presentation"],
+                    sw_base_sum,
+                )
                 members_summary = []
                 for m in sw_report["members"]:
                     idx = m["index"]
@@ -2031,6 +2150,11 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                     if (
                         not (m_store_prop / "proposal.json").is_file()
                         or (m_store_prop / "proposal.json").read_bytes() != m_prop_bytes
+                        or not (m_store_prop / "pending.json").is_file()
+                        or not _exact_json_equal(
+                            decode((m_store_prop / "pending.json").read_bytes()),
+                            _expected_pending(ident, m_prop_bytes),
+                        )
                         or not _exact_json_equal(decode((m_store_prop / "decision.json").read_bytes()), m_dec)
                     ):
                         raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} disagrees with store proposal record")
@@ -2044,41 +2168,47 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                     except (ValueError, RevisionError) as exc:
                         m_derive_exc = exc
 
+                    expected_m_reason: str | None = None
+                    cmp_doc: dict | None = None
                     if exp_m_child is not None:
-                        if m_dec.get("status") != "accepted" or m_dec.get("reference") != exp_m_ref:
+                        exp_m_dec = _expected_decision(ident, m_prop_bytes, accepted_ref=exp_m_ref)
+                        if not _exact_json_equal(m_dec, exp_m_dec):
                             raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} decision disagrees with derived revision")
                         expected_revision_dirs.add(m_hash)
                         m_stored_rev, _ = store.read(exp_m_ref)
                         if not _exact_json_equal(m_stored_rev, exp_m_child):
                             raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} store revision disagrees")
                         _, _, m_child_sum, _ = model_runs.inspect_run(m_dir / "run", expected_reference=exp_m_ref)
-                        if m_child_sum.get("status") == "rejected":
-                            _verify_rejected_run(
-                                m_dir / "run",
-                                exp_m_child,
-                                compiled["investigation"],
-                                compiled["analysis"],
-                                compiled["presentation"],
-                                m_child_sum,
-                            )
+                        _verify_run_dir_and_summary(
+                            m_dir / "run",
+                            exp_m_child,
+                            compiled["investigation"],
+                            compiled["analysis"],
+                            compiled["presentation"],
+                            m_child_sum,
+                        )
                         exp_m_entries = {"proposal.json", "decision.json", "reference.json", "run", "run.REPORT.md"}
                         if m_child_sum["execution_complete"]:
                             exp_m_entries.add("comparison.json")
+                            cmp_doc = decode((m_dir / "comparison.json").read_bytes())
+                            if not _is_complete_comparison(cmp_doc, requested_ids):
+                                expected_m_reason = "native comparison unavailable for at least one observation"
                         if {p.name for p in m_dir.iterdir()} != exp_m_entries:
                             raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} has unexpected files")
                     else:
-                        exp_m_status = "no_op" if getattr(m_derive_exc, "code", "") == "no_op" else "rejected"
-                        exp_m_code = getattr(m_derive_exc, "code", "invalid_proposal")
-                        exp_m_reason = str(m_derive_exc)
-                        if (
-                            m_dec.get("status") != exp_m_status
-                            or m_dec.get("code") != exp_m_code
-                            or m_dec.get("reason") != exp_m_reason
-                            or m_dec.get("reference") is not None
-                        ):
+                        exp_m_dec = _expected_decision(ident, m_prop_bytes, exc=m_derive_exc)
+                        if not _exact_json_equal(m_dec, exp_m_dec):
                             raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} rejection disagrees with native derivation")
+                        expected_m_reason = exp_m_dec["reason"]
                         if {p.name for p in m_dir.iterdir()} != {"proposal.json", "decision.json"}:
                             raise RevisionError("explore_integrity", f"rejected sweep '{sid}' member-{idx:02d} has unexpected files")
+
+                    if expected_m_reason is None:
+                        if "reason" in m:
+                            raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} has unexpected reason")
+                    else:
+                        if m.get("reason") != expected_m_reason:
+                            raise RevisionError("explore_integrity", f"sweep '{sid}' member-{idx:02d} reason disagrees with verified state")
 
                     mrow: dict[str, Any] = {
                         "index": idx,
@@ -2090,12 +2220,12 @@ def inspect_explore(output: str | Path) -> dict[str, Any]:
                     }
                     if "comparison_path" in m:
                         cmp_file = sw_dir / m["comparison_path"]
-                        cmp_doc = decode(cmp_file.read_bytes())
+                        cmp_doc = decode(cmp_file.read_bytes()) if cmp_doc is None else cmp_doc
                         mrow["comparison_path"] = cmp_file.relative_to(root).as_posix()
                         mrow["comparison_status"] = cmp_doc["status"]
                         mrow["measurements"] = cmp_doc["measurements"]
-                    if "reason" in m:
-                        mrow["reason"] = m["reason"]
+                    if expected_m_reason is not None:
+                        mrow["reason"] = expected_m_reason
                     members_summary.append(mrow)
                 expected_sweeps.append(
                     {
