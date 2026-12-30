@@ -405,6 +405,13 @@ def get_capabilities() -> dict:
                 'python -m emfeeld explore SPEC.json --output NEW_DIR',
                 'python -m emfeeld explore SPEC.json --validate-only',
                 'python -m emfeeld explore --inspect EXPLORE_DIR',
+                'python -m emfeeld view TARGET [--screenshot PNG] [--sample-index N]',
+            ],
+            'unified_view_targets': [
+                'scene JSON (schema_version 1)',
+                'observation packet JSON (observation_schema_version 1; validated before display)',
+                'lorentz_motion model JSON (evaluates once) or saved report JSON (read-only playback; never re-solves)',
+                'sealed model_runs directory or render-ready explore directory (read-only playback; never re-solves)',
             ],
             'python_api': ['emfeeld.validate_explore', 'emfeeld.run_explore', 'emfeeld.inspect_explore'],
             'required_top_level_keys': ['explore_version', 'id', 'title', 'kind', 'provenance', 'interpretation', 'model'],

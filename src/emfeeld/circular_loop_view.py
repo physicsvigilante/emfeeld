@@ -347,8 +347,16 @@ def save_snapshot(authored: CircularLoopState, destination, *, lesson=None,
             current_arrow_display_xyz=data.current_arrow_display_xyz,
             field_arrow_display_xyz=data.field_arrow_display_xyz,
             probe_display_xyz=data.probe_display_xyz)
-        files = ("circular_loop_magnetism.py",
-                 "circular_loop_presentation.py", "circular_loop_view.py", "_io.py")
+        files = (
+            "circular_loop_magnetism.py",
+            "circular_loop_presentation.py",
+            "circular_loop_source.py",
+            "circular_loop_view.py",
+            "wire_magnetism.py",
+            "_io.py",
+            "_precision.py",
+            "_validation.py",
+        )
         hashes = {f: _sha((Path(__file__).parent/f).read_bytes()) for f in files}
         report = {
             "model": "ideal_circular_current_loop_axis",

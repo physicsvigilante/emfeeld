@@ -6,46 +6,23 @@ All physical distances are metres and field components are tesla.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from decimal import Decimal
 import json
 import math
 from pathlib import Path
 
 import numpy as np
-from scipy.constants import mu_0
+
+from ._validation import (
+    float_token as _float_token,
+    no_duplicate_pairs as _pairs,
+    number as _number,
+)
+from .circular_loop_source import CircularCurrentLoop
 
 VERSION = 1
 TYPE = "ideal_circular_current_loop_axis"
 _KEYS = {"lesson_version", "lesson_type", "centre_m", "normal_direction",
          "current_A", "radius_m", "probe_z_m", "samples_per_loop"}
-
-
-def _float_token(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value) or (value == 0 and Decimal(token) != 0):
-        raise ValueError("loop JSON float64 overflow/underflow: " + token)
-    return value
-
-
-def _pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate loop JSON key: " + key)
-        result[key] = value
-    return result
-
-
-def _number(value, name):
-    if type(value) not in (int, float):
-        raise ValueError(name + " must be a real number (not bool)")
-    try:
-        value = float(value)
-    except (OverflowError, TypeError, ValueError) as exc:
-        raise ValueError(name + " is not representable") from exc
-    if not math.isfinite(value):
-        raise ValueError(name + " must be finite")
-    return value
 
 
 def _vector(value, name):
@@ -170,24 +147,20 @@ def basis(state: CircularLoopState):
 def axis_field(state: CircularLoopState, z_m=None):
     """Exact on-axis vector B(z) in tesla; z measured along positive u.
 
+    Delegates to the authoritative `CircularCurrentLoop.axis_field` backend.
     Deliberately accepts an axial scalar only. Arbitrary Cartesian probes must
     use field_at_point, which rejects off-axis points.
     """
     z = state.probe_z_m if z_m is None else _number(z_m, "z_m")
     if abs(z) > 100.0:
         raise ValueError("axis probe outside lesson domain")
-    if state.current_A == 0:
-        return np.zeros(3, dtype=float)
-    radius = state.radius_m
-    # hypot avoids needless intermediate overflow and preserves representability.
-    denom = math.hypot(radius, z) ** 3
-    scalar = mu_0 * state.current_A * radius * radius / (2.0 * denom)
-    if not math.isfinite(scalar) or scalar == 0:
-        raise ValueError("nonrepresentable nonzero axial magnetic field")
-    field = scalar * np.asarray(state.normal_direction, dtype=float)
-    if not np.isfinite(field).all() or not np.any(field):
-        raise ValueError("nonrepresentable B components")
-    return field
+    loop = CircularCurrentLoop(
+        center_m=state.centre_m,
+        normal=state.normal_direction,
+        radius_m=state.radius_m,
+        current_A=state.current_A,
+    )
+    return loop.axis_field(z)
 
 
 def _cartesian_probe(point_m):

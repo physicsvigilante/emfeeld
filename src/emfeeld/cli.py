@@ -36,6 +36,7 @@ def _protect_input(scene_path, output_path):
     """Reject aliases as well as equal names before any solve or rendering."""
     if output_path is not None and (
         output_path.resolve() == scene_path.resolve()
+        or (scene_path.is_dir() and output_path.resolve().is_relative_to(scene_path.resolve()))
         or (output_path.exists() and scene_path.samefile(output_path))
     ):
         raise ValueError("output must not overwrite the input scene")
@@ -76,6 +77,106 @@ def _save_screenshot(plot, output):
             temporary.unlink(missing_ok=True)
 
 
+def _save_screenshot_bytes(output: Path, raw: bytes) -> None:
+    """Atomically write staged screenshot bytes to output."""
+    if not raw:
+        raise OSError("renderer did not produce a screenshot")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=output.parent,
+                prefix=".emfeeld-", suffix=output.suffix, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(raw)
+        os.replace(temporary, output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _view_target(target: Path, *, screenshot: Path | None, sample_index: int) -> None:
+    """Unified viewer dispatch across scenes, observation packets, Lorentz files, and sealed dirs.
+
+    Recorded runs and saved Lorentz reports are strictly read-only playback (never re-solved).
+    """
+    if target.is_dir():
+        if (target / "explore_report.json").is_file():
+            from .explore import inspect_explore
+
+            rep = inspect_explore(target)
+            if rep.get("category") != "named_model" or not rep.get("baseline", {}).get("render_ready", False):
+                raise ValueError(
+                    "sealed explore baseline has no complete recorded 3D scene; "
+                    "static/conductor values remain available and no extra motion was simulated"
+                )
+            run_dir = target / "baseline"
+        elif (target / "run.json").is_file() and (target / "integrity.json").is_file():
+            run_dir = target
+        else:
+            raise ValueError("directory must be a sealed emfeeld run or explore directory")
+
+        from .model_runs import present_run
+
+        if screenshot is None:
+            present_run(run_dir, sample_index=sample_index)
+            return
+        with tempfile.TemporaryDirectory(prefix=".emfeeld-view-") as tmp:
+            stage = Path(tmp) / "shot"
+            present_run(run_dir, sample_index=sample_index, screenshot_directory=stage)
+            _save_screenshot_bytes(screenshot, (stage / "frame.png").read_bytes())
+        return
+
+    if sample_index != 0:
+        raise ValueError("--sample-index is only supported when viewing a sealed recorded run directory")
+
+    raw = target.read_bytes()
+    from .model_revisions import decode
+
+    doc = decode(raw)
+    if isinstance(doc, dict) and "observation_schema_version" in doc:
+        from .observations import packet_from_dict
+        from .scene import scene_from_dict
+        from .viewer import make_plotter
+
+        packet_from_dict(doc)
+        scene = scene_from_dict(doc["scene"])
+        plot = make_plotter(scene, off_screen=bool(screenshot))
+        try:
+            if screenshot:
+                _save_screenshot(plot, screenshot)
+            else:
+                plot.show()
+        finally:
+            plot.close()
+        return
+
+    if isinstance(doc, dict) and doc.get("kind") == "lorentz_motion":
+        from .lorentz_view import load_presentation_for_cli, render_lorentz_pyvista
+
+        presentation = load_presentation_for_cli(target)
+        plot = render_lorentz_pyvista(presentation, off_screen=bool(screenshot))
+        try:
+            if screenshot:
+                _save_screenshot(plot, screenshot)
+            else:
+                plot.show()
+        finally:
+            plot.close()
+        return
+
+    scene = scene_from_json(raw.decode("utf-8"))
+    from .viewer import make_plotter
+
+    plot = make_plotter(scene, off_screen=bool(screenshot))
+    try:
+        if screenshot:
+            _save_screenshot(plot, screenshot)
+        else:
+            plot.show()
+    finally:
+        plot.close()
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "model":
@@ -90,18 +191,23 @@ def main(argv=None):
     parser.add_argument("scene", type=Path, nargs="?")
     parser.add_argument("--output", type=Path, help="NPZ for run, JSON for capabilities, magnetic-field, lorentz-motion, grounded-plane, conducting-sphere or conducting-cavity")
     parser.add_argument("--screenshot", type=Path, help="view only: offscreen PNG instead of desktop window")
+    parser.add_argument("--sample-index", type=int, default=0, help="view only (sealed recorded runs): zero-based saved sample index")
     args = parser.parse_args(argv)
     if args.command == "capabilities":
-        if args.scene is not None or args.screenshot is not None:
-            parser.error("capabilities takes no scene or screenshot")
+        if args.scene is not None or args.screenshot is not None or args.sample_index != 0:
+            parser.error("capabilities takes no scene, screenshot, or sample-index")
         from .capabilities import main as capabilities_main
         return capabilities_main(["--output", str(args.output)] if args.output is not None else [])
     if args.scene is None:
-        parser.error("a scene or model file is required")
+        parser.error("a scene, packet, model file, or sealed run/explore directory is required")
     if args.output and args.command not in ("run", "magnetic-field", "lorentz-motion", "grounded-plane", "conducting-sphere", "conducting-cavity"):
         parser.error("--output requires run, magnetic-field, lorentz-motion, grounded-plane, conducting-sphere, conducting-cavity or capabilities")
     if args.screenshot and args.command != "view":
         parser.error("--screenshot is only valid with view")
+    if args.sample_index != 0 and args.command != "view":
+        parser.error("--sample-index is only valid with view")
+    if args.sample_index < 0:
+        parser.error("--sample-index must be nonnegative")
     try:
         # PyVista appends .png when the requested screenshot has no extension.
         # Protect the effective destination as well as the spelling the user supplied.
@@ -142,12 +248,15 @@ def main(argv=None):
                         raise
             print(text, end="")
             return 0 if report["status"] == "ok" else 1
+        if args.command == "view":
+            _view_target(args.scene, screenshot=args.screenshot, sample_index=args.sample_index)
+            return 0
         scene_document = args.scene.read_text(encoding="utf-8")
         scene = scene_from_json(scene_document)
         if args.command == "validate":
             print(json.dumps({"valid_schema": True, "title": scene.title,
                               "trajectory_supported": scene.model.trajectory_safe or not scene.particles}))
-        elif args.command == "run":
+        else:
             trajectories, summary = run_scene(scene)
             summary_text = json.dumps(summary, indent=2, allow_nan=False)
             if args.output:
@@ -158,16 +267,6 @@ def main(argv=None):
                         arrays[f"particle_{i}_{key}"] = getattr(trajectory, key)
                 _save_npz(args.output, arrays)
             print(summary_text)
-        else:
-            from .viewer import make_plotter
-            plot = make_plotter(scene, off_screen=bool(args.screenshot))
-            try:
-                if args.screenshot:
-                    _save_screenshot(plot, args.screenshot)
-                else:
-                    plot.show()
-            finally:
-                plot.close()
     except (ValueError, RuntimeError, OSError, TypeError) as exc:
         print(f"emfeeld: {exc}", file=sys.stderr)
         return 2

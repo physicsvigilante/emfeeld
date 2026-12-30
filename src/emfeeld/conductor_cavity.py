@@ -15,24 +15,13 @@ from pathlib import Path
 import numpy as np
 from scipy.constants import epsilon_0
 
+from ._validation import no_duplicate_pairs as _pairs, number as _number
 from .fields import DomainError
 
 K = 1.0 / (4 * math.pi * epsilon_0)
 MAX_OFFSET = 0.9  # explicit V1 display/model admission, not a changed field law
 KEYS = {'lesson_version', 'inner_radius_m', 'outer_radius_m', 'charge_C',
         'charge_position_m', 'mode', 'conductor_charge_C'}
-
-
-def _number(value, name):
-    if type(value) not in (int, float):
-        raise ValueError(f'{name} must be a finite JSON number')
-    try:
-        result = float(value)
-    except (OverflowError, ValueError) as exc:
-        raise ValueError(f'{name} must be finite float64') from exc
-    if not math.isfinite(result):
-        raise ValueError(f'{name} must be finite')
-    return result
 
 
 def _vectors(value, name):
@@ -176,6 +165,48 @@ class ConductorCavity:
     def outer_density_C_m2(self):
         return self.outer_charge_C / (4*math.pi*self.outer_radius_m**2)
 
+    def to_conducting_cavity_packet(
+        self, *, probes=(), surface_probes=(), charge_force_observations=()
+    ) -> dict:
+        """Compile this lesson state to an authoritative V1 conducting_cavity packet."""
+        if self.mode == 'grounded':
+            cavity = {
+                'center_m': [0.0, 0.0, 0.0],
+                'inner_radius_m': self.inner_radius_m,
+                'outer_radius_m': self.outer_radius_m,
+                'boundary': 'grounded',
+            }
+        elif self.conductor_charge_C == 0.0:
+            cavity = {
+                'center_m': [0.0, 0.0, 0.0],
+                'inner_radius_m': self.inner_radius_m,
+                'outer_radius_m': self.outer_radius_m,
+                'boundary': 'isolated_neutral',
+            }
+        else:
+            cavity = {
+                'center_m': [0.0, 0.0, 0.0],
+                'inner_radius_m': self.inner_radius_m,
+                'outer_radius_m': self.outer_radius_m,
+                'boundary': 'isolated_charged',
+                'net_conductor_charge_C': self.conductor_charge_C,
+            }
+        packet: dict = {
+            'model_version': 1,
+            'kind': 'conducting_cavity',
+            'cavity': cavity,
+            'free_charges': [
+                {'id': 'q0', 'position_m': list(self.charge_position_m), 'charge_C': self.charge_C}
+            ],
+        }
+        if probes:
+            packet['probes'] = list(probes)
+        if surface_probes:
+            packet['surface_probes'] = list(surface_probes)
+        if charge_force_observations:
+            packet['charge_force_observations'] = list(charge_force_observations)
+        return packet
+
     def summary(self):
         return {
             'model': 'one held point charge in a concentric spherical conductor; no exterior charges',
@@ -200,17 +231,10 @@ def from_dict(data):
 
 
 def load_lesson(path):
-    def pairs(items):
-        d = {}
-        for k, v in items:
-            if k in d:
-                raise ValueError(f'duplicate key: {k}')
-            d[k] = v
-        return d
     raw = Path(path).read_bytes()
     if len(raw) > 65536:
         raise ValueError('lesson input exceeds 64 KiB')
-    return from_dict(json.loads(raw.decode('utf-8'), parse_float=finite_float, object_pairs_hook=pairs))
+    return from_dict(json.loads(raw.decode('utf-8'), parse_float=finite_float, object_pairs_hook=_pairs))
 
 
 def spherical_quadrature(model, order=32):
