@@ -22,6 +22,11 @@ from .model_revisions import (LORENTZ_ELECTRIC_SOURCE_TYPES,
                               STATIC_ELECTRIC_SOURCE_TYPES,
                               allowed_property_edits)
 from .sweeps import SUPPORTED_KINDS as SWEEP_SUPPORTED_KINDS
+from .explore import (
+    CONDUCTOR_KINDS as EXPLORE_CONDUCTOR_KINDS,
+    EXPLORE_VERSION,
+    NAMED_MODEL_KINDS as EXPLORE_NAMED_MODEL_KINDS,
+)
 from .trajectory_samples import QUANTITIES, SOLVER_SETTINGS
 from .plane_events import DIRECTIONS
 from .radial_events import DIRECTIONS as RADIAL_DIRECTIONS
@@ -393,6 +398,21 @@ def get_capabilities() -> dict:
             },
             'sweep_kinds': list(SWEEP_SUPPORTED_KINDS),
             'scenario_comparison_and_ensemble_kinds': ['electric', 'gravity'],
+        },
+        'explore_facade': {
+            'explore_version': EXPLORE_VERSION,
+            'commands': [
+                'python -m emfeeld explore SPEC.json --output NEW_DIR',
+                'python -m emfeeld explore SPEC.json --validate-only',
+                'python -m emfeeld explore --inspect EXPLORE_DIR',
+            ],
+            'python_api': ['emfeeld.validate_explore', 'emfeeld.run_explore', 'emfeeld.inspect_explore'],
+            'required_top_level_keys': ['explore_version', 'id', 'title', 'kind', 'provenance', 'interpretation', 'model'],
+            'optional_named_model_keys': ['observations (required for named models)', 'analysis', 'presentation', 'variants (1..8)', 'sweeps (1..8)'],
+            'named_model_kinds': list(EXPLORE_NAMED_MODEL_KINDS),
+            'conductor_kinds': list(EXPLORE_CONDUCTOR_KINDS),
+            'semantics': 'Compiles one strict explore_version: 1 document onto existing immutable ModelStore/model_runs/model_cli/sweeps or conductor image backends inside a fresh sealed output directory; no second store, no second solver, and no hidden physics assumptions.',
+            'defaults_disclosed': 'Any facade defaults (static analysis mode, default DOP853 checks, display bounds_m, default requirements, or root-pinned expected_value lookups) are explicitly listed in defaults_applied and written into compiled/ artifacts.',
         },
         'packet': {'observation_schema_version': 1,
                    'required': ['observation_schema_version', 'scene', 'observations'], 'optional': ['notes'],

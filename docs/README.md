@@ -10,6 +10,7 @@ Use this index to separate **active guides and contracts** from **dated validati
 |---|---|
 | [AUTHORING_WORKFLOW.md](AUTHORING_WORKFLOW.md) | End-to-end question-to-packet authoring, replay, and evidence rules. |
 | [CAPABILITIES.md](CAPABILITIES.md) | Machine-readable capability discovery (`python -m emfeeld capabilities`). |
+| [EXPLORE_FACADE_V1.md](EXPLORE_FACADE_V1.md) | Single-document `explore_version: 1` LLM-first declarative facade (`emfeeld explore` / `emfeeld.run_explore`). |
 | [LLM_DIRECTED_EXPLORATION.md](LLM_DIRECTED_EXPLORATION.md) | Guiding principle for LLM-assisted physical exploration over reusable models. |
 | [QUESTION_FIRST_TRIAL_V1.md](QUESTION_FIRST_TRIAL_V1.md) | Question-first hash-lock protocol and strict measurement-coverage checks. |
 | [TEACHING_STUDIES.md](TEACHING_STUDIES.md) | Bounded V1 two-configuration teaching study contract. |
