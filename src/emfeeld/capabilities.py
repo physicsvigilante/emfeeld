@@ -364,7 +364,7 @@ def get_capabilities() -> dict:
                 'python -m emfeeld.sweeps inspect SWEEP_DIR',
             ],
             'supported_kinds': ['electric', 'gravity', 'static_magnetic_field', 'static_electromagnetic_field', 'lorentz_motion'],
-            'model_apply_proposals': 'bounded to proposal_version 1 and 2 across all supported kinds; use model revise + model run for proposal_version 3 atomic edits',
+            'model_apply_proposals': 'supports proposal_version 1, 2, and 3 across all supported kinds',
             'static_magnetic_field': {
                 'import_version': 1,
                 'supported_source_model_versions': [1, 2, 4],
