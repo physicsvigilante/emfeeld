@@ -840,9 +840,10 @@ def test_lorentz_structural_gauge_shift_marks_energy_comparisons_incompatible(tm
     assert model_runs.execute(store.path, ref_0, inv, ana, pres, run_0, run_id="r-g0")["status"] == "complete"
     assert model_runs.execute(store.path, ref_1, inv, ana, pres, run_1, run_id="r-g1")["status"] == "complete"
 
-    # P2-2 contract verification: model apply remains bounded to V1/V2 proposals.
-    with pytest.raises(ValueError, match="proposal_version 1 or 2"):
-        model_cli.apply_revision(p_shift, store_path=store.path, using=run_0, output=tmp_path / "v3-apply-rej")
+    # Unsupported proposal versions (>3 or non-int) remain rejected by model apply.
+    bad_ver = _write(tmp_path / "p_v4.json", {**json.loads(p_shift.read_text(encoding="utf-8")), "proposal_version": 4})
+    with pytest.raises(ValueError, match="proposal_version 1, 2, or 3"):
+        model_cli.apply_revision(bad_ver, store_path=store.path, using=run_0, output=tmp_path / "v4-apply-rej")
 
     cmp = model_runs.compare_runs(run_0, run_1)
     by_id = {row["id"]: row for row in cmp["measurements"]}
@@ -1180,6 +1181,6 @@ def test_capabilities_lists_magnetic_and_lorentz_named_model_workflow():
     caps = get_capabilities()
     nm = caps["named_model_workflow"]
     assert nm["supported_kinds"] == ["electric", "gravity", "static_magnetic_field", "static_electromagnetic_field", "lorentz_motion"]
-    assert "proposal_version 1 and 2" in nm["model_apply_proposals"]
+    assert "proposal_version 1, 2, and 3" in nm["model_apply_proposals"]
     assert nm["static_magnetic_field"]["recorded_preview"] is False
     assert nm["lorentz_motion"]["recorded_preview"] is True

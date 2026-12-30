@@ -12,9 +12,9 @@ After a native model has been imported and one investigation has run:
 python -m emfeeld model apply revision.json --store my-model --using runs/root-motion --output runs/change-001 --view
 ```
 
-`revision.json` is an existing native `proposal_version: 1` document. It already
-pins the exact parent model/revision/hash, target identity, expected old value,
-new value, category, scenario intent and provenance. This command does not infer
+`revision.json` is an existing native `proposal_version: 1`, `2`, or `3` document. It already
+pins the exact parent model/revision/hash, target identity (or atomic changes list),
+expected old value, new value, category, scenario intent and provenance. This command does not infer
 or alter those facts. `--using` selects a sealed native run of the same root model:
 only its investigation, analysis and presentation settings are reused. It need
 not be the proposal's parent, but both must belong to the identical model lineage.

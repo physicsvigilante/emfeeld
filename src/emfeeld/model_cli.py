@@ -101,8 +101,8 @@ def apply_revision(proposal_path: str | Path, *, store_path: str | Path,
     raw_proposal = proposal_path.read_bytes()
     proposal = decode(raw_proposal)
     if (not isinstance(proposal, dict) or type(proposal.get('proposal_version')) is not int
-            or proposal['proposal_version'] not in (1, 2)):
-        raise ValueError('a native proposal_version 1 or 2 document is required; portable helper revisions are not auto-converted')
+            or proposal['proposal_version'] not in (1, 2, 3)):
+        raise ValueError('a native proposal_version 1, 2, or 3 document is required; portable helper revisions are not auto-converted')
     for name in ('proposal_id', 'revision_id'):
         identifier(proposal.get(name))
     check_reference(proposal.get('parent'))
