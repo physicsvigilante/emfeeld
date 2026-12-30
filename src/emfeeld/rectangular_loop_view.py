@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -22,15 +21,7 @@ from .rectangular_loop_presentation import prepare
 from .output_safety import protect_saved_evidence
 
 
-def _json(path, obj):
-    Path(path).write_text(
-        json.dumps(obj, sort_keys=True, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8"
-    )
-
-
-def _sha(data):
-    return hashlib.sha256(data).hexdigest()
+from ._io import sha256_bytes as _sha, write_json as _json
 
 
 class TorqueLesson:
@@ -370,7 +361,8 @@ def save_snapshot(authored: RectangularLoopState, destination, *,
             display_force_vectors=data.side_force_vectors_display_xyz)
         file_names = ("rectangular_loop_torque.py",
                       "rectangular_loop_presentation.py",
-                      "rectangular_loop_view.py")
+                      "rectangular_loop_view.py",
+                      "_io.py")
         code = {f: _sha((Path(__file__).parent/f).read_bytes()) for f in file_names}
         report = {
             "model": "ideal_rectangular_current_loop_uniform_B",

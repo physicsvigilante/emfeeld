@@ -22,24 +22,32 @@ from fractions import Fraction
 import hashlib
 import json
 import math
-import re
 
 from scipy.constants import epsilon_0
 
-from .magnetic_probes import _keys, _records
-from .observations import ID_PATTERN
-from .wire_magnetism import _float_token, _no_duplicate_pairs, _number, _vec
+from ._conductor_common import (
+    BOUND_M,
+    FreePointCharge,
+    PI_DEC as _PI_DEC,
+    RES_DEC as _RES_DEC,
+    coulomb_k_dec as _coulomb_k_dec,
+    dec_to_float_checked as _dec_to_float_checked,
+    frac_to_dec as _frac_to_dec,
+    sum_sqrt_terms_exact as _sum_sqrt_terms_exact,
+    unscaled_point_term_exact as _unscaled_point_term_exact,
+)
+from ._validation import (
+    check_keys as _keys,
+    float_token as _float_token,
+    no_duplicate_pairs as _no_duplicate_pairs,
+    number as _number,
+    optional_records as _optional_records,
+    records as _records,
+    vec3 as _vec,
+)
 
 MODEL_VERSION = 1
 KIND = "grounded_conducting_plane"
-BOUND_M = 1e5
-
-_PI_DEC = Decimal("3.1415926535897932384626433832795028841971693993751058209749445923")
-_TINY = float(math.ldexp(1.0, -1022))  # np.finfo(float).tiny
-_SUBNORMAL_TOL_DEC = Decimal(8) * Decimal.from_float(math.ulp(1.0))
-_RES_DEC = Decimal(64) * Decimal.from_float(math.ulp(1.0))
-_ADAPTIVE_PRECS = (64, 160, 360, 720)
-_GUARD_DIGITS = 20
 _SURFACE_MEMBERSHIP_REL_TOL = Decimal("1e-9")
 
 ASSUMPTIONS = (
@@ -49,133 +57,6 @@ ASSUMPTIONS = (
     "conductor (s < 0, where E = 0 and V = 0); induced charge resides solely on s = 0; "
     "system_interaction_energy_J includes the half-space factor of 1/2 on image interactions."
 )
-
-
-def _frac_to_dec(value: Fraction) -> Decimal:
-    return Decimal(value.numerator) / Decimal(value.denominator)
-
-
-def _dec_to_float_checked(comp_d: Decimal, label: str) -> float:
-    if comp_d == 0:
-        return 0.0
-    val = float(comp_d)
-    if not math.isfinite(val):
-        raise OverflowError(f"unrepresentable {label}")
-    if abs(val) < _TINY:
-        if val == 0.0 or abs(Decimal.from_float(val) / comp_d - Decimal(1)) > _SUBNORMAL_TOL_DEC:
-            raise ValueError(f"nonzero {label} component lost precision")
-    return val
-
-
-def _exact_sqrt_ratio(r_new: Fraction, r_base: Fraction) -> Fraction | None:
-    """Return exact rational sqrt(r_new / r_base) if r_new / r_base is a rational square."""
-    ratio = r_new / r_base
-    sn = math.isqrt(ratio.numerator)
-    if sn * sn != ratio.numerator:
-        return None
-    sd = math.isqrt(ratio.denominator)
-    if sd * sd != ratio.denominator:
-        return None
-    return Fraction(sn, sd)
-
-
-_MAX_EXACT_PAIRWISE_CLASSES = 256
-
-
-def _group_equal_radicals(terms: list[tuple[Fraction, Fraction]]) -> list[tuple[Fraction, Fraction]]:
-    """O(M) hash-table merge of terms sharing the exact same rational radicand R."""
-    buckets: dict[Fraction, Fraction] = {}
-    for coeff, rad_sq in terms:
-        if coeff == 0:
-            continue
-        buckets[rad_sq] = buckets.get(rad_sq, Fraction(0)) + coeff
-    return [(rad_sq, total_c) for rad_sq, total_c in buckets.items() if total_c != 0]
-
-
-def _reduce_sqrt_classes(grouped: list[tuple[Fraction, Fraction]]) -> list[tuple[Fraction, Fraction]]:
-    """Combine exact rational-square equivalence classes for sum_i c_i / sqrt(R_i).
-
-    By Besicovitch's theorem on linear independence of square roots of rationals,
-    the exact sum vanishes if and only if every equivalence class (modulo Q*^2)
-    sums to exact Fraction(0).
-    """
-    classes: list[list[Fraction]] = []  # [base_R, total_c]
-    for rad_sq, coeff in grouped:
-        if coeff == 0:
-            continue
-        matched = False
-        for entry in classes:
-            scale = _exact_sqrt_ratio(rad_sq, entry[0])
-            if scale is not None:
-                entry[1] += coeff / scale
-                matched = True
-                break
-        if not matched:
-            classes.append([rad_sq, coeff])
-    return [(base_r, total_c) for base_r, total_c in classes if total_c != 0]
-
-
-def _eval_grouped_at_prec(grouped: list[tuple[Fraction, Fraction]], prec: int) -> tuple[Fraction, Fraction]:
-    total = Fraction(0)
-    mag = Fraction(0)
-    with localcontext() as ctx:
-        ctx.prec = prec
-        for base_r, total_c in grouped:
-            t_dec = _frac_to_dec(total_c) / _frac_to_dec(base_r).sqrt()
-            ft = Fraction(t_dec)
-            total += ft
-            mag += abs(ft)
-    return total, mag
-
-
-def _sum_sqrt_terms_exact(
-    term_lists: tuple[list[tuple[Fraction, Fraction]], ...],
-    label: str,
-) -> tuple[Fraction, ...]:
-    """Order-independent O(M) fast-path + exact radical-class fallback sum of c / sqrt(R).
-
-    1. O(M) hash-table merge cancels identical rational radicands immediately.
-    2. O(M) 64-digit Decimal evaluation resolves ordinary well-conditioned nonzero
-       sums without any pairwise radical scan.
-    3. Only unresolved or apparently-zero aggregates invoke exact rational-square
-       equivalence-class reduction (bounded by `_MAX_EXACT_PAIRWISE_CLASSES`) and
-       adaptive precision escalation through `_ADAPTIVE_PRECS`. A rounded zero is
-       never accepted for an unreduced or strictly nonzero aggregate.
-    """
-    grouped_lists = [_group_equal_radicals(terms) for terms in term_lists]
-    results: list[Fraction | None] = [Fraction(0) if not grp else None for grp in grouped_lists]
-    if all(r is not None for r in results):
-        return tuple(results)  # type: ignore[arg-type]
-
-    # Fast O(M) nonzero path at 64 digits.
-    scale_64 = 10 ** (_ADAPTIVE_PRECS[0] - _GUARD_DIGITS)
-    for idx, grp in enumerate(grouped_lists):
-        if results[idx] is not None:
-            continue
-        total, mag = _eval_grouped_at_prec(grp, _ADAPTIVE_PRECS[0])
-        if total != 0 and abs(total) * scale_64 >= mag:
-            results[idx] = total
-    if all(r is not None for r in results):
-        return tuple(results)  # type: ignore[arg-type]
-
-    # Slow path only for aggregates that cancelled or remained unresolved at 64 digits.
-    for idx, grp in enumerate(grouped_lists):
-        if results[idx] is not None:
-            continue
-        work = grp
-        if len(work) <= _MAX_EXACT_PAIRWISE_CLASSES:
-            work = _reduce_sqrt_classes(work)
-            if not work:
-                results[idx] = Fraction(0)
-                continue
-        for prec in _ADAPTIVE_PRECS[1:]:
-            total, mag = _eval_grouped_at_prec(work, prec)
-            if total != 0 and abs(total) * (10 ** (prec - _GUARD_DIGITS)) >= mag:
-                results[idx] = total
-                break
-        if results[idx] is None:
-            raise ValueError(f"unresolved cancellation in {label}")
-    return tuple(results)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)
@@ -262,46 +143,6 @@ class GroundedPlane:
                 if dk != 0:
                     normal_ulp += (abs(_frac_to_dec(dk)) / n_norm) * Decimal.from_float(math.ulp(nk))
             return Decimal(16) * normal_ulp
-
-
-@dataclass(frozen=True)
-class FreePointCharge:
-    id: str
-    position_m: tuple[float, float, float]
-    charge_C: float
-
-    @property
-    def position_frac(self) -> tuple[Fraction, Fraction, Fraction]:
-        return tuple(Fraction(x) for x in self.position_m)
-
-
-def _coulomb_k_dec() -> Decimal:
-    return Decimal(1) / (Decimal(4) * _PI_DEC * _frac_to_dec(Fraction(epsilon_0)))
-
-
-def _unscaled_point_term_exact(
-    target_frac: tuple[Fraction, Fraction, Fraction],
-    src_frac: tuple[Fraction, Fraction, Fraction],
-    charge_C: float,
-):
-    """Return exact algebraic (c, R) pairs for unscaled (E_x, E_y, E_z, V) = c / sqrt(R)."""
-    if charge_C == 0.0:
-        zero = (Fraction(0), Fraction(1))
-        return (zero, zero, zero), zero
-    disp = tuple(ti - si for ti, si in zip(target_frac, src_frac))
-    r2 = sum(d * d for d in disp)
-    t_norm = math.hypot(*(float(x) for x in target_frac))
-    s_norm = math.hypot(*(float(x) for x in src_frac))
-    with localcontext() as ctx:
-        ctx.prec = 64
-        tol = _RES_DEC * (Decimal.from_float(t_norm) + Decimal.from_float(s_norm))
-        r_d = _frac_to_dec(r2).sqrt()
-    if r_d <= tol:
-        raise ZeroDivisionError("on_or_unresolved_near_free_charge")
-    q = Fraction(charge_C)
-    e_pairs = tuple((q * d / r2, r2) for d in disp)
-    v_pair = (q, r2)
-    return e_pairs, v_pair
 
 
 def _evaluate_field_probe(
@@ -589,21 +430,6 @@ def _system_interaction_energy(
     except (OverflowError, ValueError) as exc:
         return None, "numerical_error", str(exc)
     return u_out, "ok", None
-
-
-def _optional_records(model: dict, key: str):
-    records = model.get(key, [])
-    if not isinstance(records, list):
-        raise ValueError(f"{key} must be an array")
-    seen = set()
-    for record in records:
-        ident = record.get("id") if isinstance(record, dict) else None
-        if not isinstance(ident, str) or not re.fullmatch(ID_PATTERN, ident):
-            raise ValueError(f"{key} id must match {ID_PATTERN}")
-        if ident in seen:
-            raise ValueError(f"duplicate {key} id: {ident}")
-        seen.add(ident)
-        yield ident, record
 
 
 def evaluate(raw: bytes) -> dict:

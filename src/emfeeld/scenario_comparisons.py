@@ -528,9 +528,7 @@ def _sources(left_path,right_path,spec):
     return left,right
 
 
-def _inventory(folder):
-    return {p.relative_to(folder).as_posix():sha256(p.read_bytes())
-            for p in sorted(folder.rglob('*')) if p.is_file() and p!=folder/'integrity.json'}
+from ._io import file_inventory as _inventory
 
 
 def compare(request_path,*,left,right,output):

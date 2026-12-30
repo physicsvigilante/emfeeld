@@ -20,6 +20,15 @@ import scipy
 from scipy.constants import c, epsilon_0, mu_0
 from scipy.integrate import solve_ivp
 
+from ._validation import (
+    ID_PATTERN,
+    check_keys as _keys,
+    float_token as _float_token,
+    no_duplicate_pairs as _no_duplicate_pairs,
+    number as _number,
+    records as _records,
+    vec3 as _vec,
+)
 from .circular_loop_source import CircularCurrentLoop
 from .dynamics import Particle, Trajectory, kinetic_energy_array, scaled_potential_array
 from .fields import DomainError, Field, Superposition, scalar
@@ -27,20 +36,10 @@ from .magnetic_probes import (
     SOURCE_TYPES,
     UniformMagneticField,
     _component_sum,
-    _keys,
-    _records,
     _refine_cancelled_loop_total,
 )
-from .observations import ID_PATTERN
 from .scene import source_from_dict
-from .wire_magnetism import (
-    InfiniteStraightWire,
-    WireAxisError,
-    _float_token,
-    _no_duplicate_pairs,
-    _number,
-    _vec,
-)
+from .wire_magnetism import InfiniteStraightWire, WireAxisError
 
 MODEL_VERSION = 1
 KIND = "lorentz_motion"

@@ -5,17 +5,28 @@ from fractions import Fraction
 import hashlib
 import json
 import math
-import re
 
 import numpy as np
 from scipy.constants import c, epsilon_0, mu_0
 
+from ._precision import (
+    dec_to_float_magnetic as _loop_dec_to_float,
+    exact_sqrt_ratio as _exact_sqrt_ratio,
+)
+from ._validation import (
+    ID_PATTERN,
+    check_keys as _keys,
+    float_token as _float_token,
+    no_duplicate_pairs as _no_duplicate_pairs,
+    number as _number,
+    records as _records,
+    vec3 as _vec,
+)
 from .fields import DomainError
 from .scene import source_from_dict
 
-from .circular_loop_source import CircularCurrentLoop, _dec_to_float_checked as _loop_dec_to_float
-from .observations import ID_PATTERN
-from .wire_magnetism import InfiniteStraightWire, WireAxisError, _float_token, _no_duplicate_pairs, _number, _vec
+from .circular_loop_source import CircularCurrentLoop
+from .wire_magnetism import InfiniteStraightWire, WireAxisError
 from .wire_segment import FiniteStraightWireSegment
 
 
@@ -41,44 +52,12 @@ SOURCE_TYPES = {
 }
 
 
-def _keys(record, required, context):
-    if not isinstance(record, dict) or set(record) != set(required):
-        raise ValueError(f"{context} requires exactly: {', '.join(required)}")
-
-
-def _records(model, key):
-    records = model[key]
-    if not isinstance(records, list) or not records:
-        raise ValueError(f"{key} must be a nonempty array")
-    seen = set()
-    for record in records:
-        ident = record.get("id") if isinstance(record, dict) else None
-        if not isinstance(ident, str) or not re.fullmatch(ID_PATTERN, ident):
-            raise ValueError(f"{key} id must match {ID_PATTERN}")
-        if ident in seen:
-            raise ValueError(f"duplicate {key} id: {ident}")
-        seen.add(ident)
-        yield ident, record
-
-
 def _component_sum(values):
     try:
         return math.fsum(values)
     except OverflowError:
         # An intermediate sum may overflow even if the final sum is finite.
         return float(sum(map(Fraction.from_float, values)))
-
-
-def _exact_sqrt_ratio(r_new: Fraction, r_base: Fraction) -> Fraction | None:
-    """Return exact rational sqrt(r_new / r_base) iff r_new / r_base is a rational square."""
-    ratio = r_new / r_base
-    sn = math.isqrt(ratio.numerator)
-    if sn * sn != ratio.numerator:
-        return None
-    sd = math.isqrt(ratio.denominator)
-    if sd * sd != ratio.denominator:
-        return None
-    return Fraction(sn, sd)
 
 
 def _axial_pairs_cancel(pairs: list[tuple[Fraction, Fraction]]) -> bool:

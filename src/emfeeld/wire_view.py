@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -19,11 +18,7 @@ from .wire_presentation import prepare
 from .output_safety import protect_saved_evidence
 
 
-def _json(path, obj):
-    Path(path).write_text(json.dumps(obj, sort_keys=True, indent=2, allow_nan=False)+'\n',encoding='utf-8')
-
-
-def _sha(b):return hashlib.sha256(b).hexdigest()
+from ._io import sha256_bytes as _sha, write_json as _json
 
 
 class WireLesson:
@@ -238,7 +233,8 @@ def save_snapshot(authored: WireState, destination, *, lesson=None, current_stat
             arc_weights_m=data.arc_weights_m,
             loop_display_xyz=data.loop_display_xyz,
             B_arrow_display_vectors=data.arrow_display_vectors)
-        code_files=('wire_magnetism.py','wire_presentation.py','wire_view.py')
+        code_files=('wire_magnetism.py','wire_presentation.py','wire_view.py',
+                    '_io.py','_validation.py','_precision.py')
         codes={f:_sha((Path(__file__).parent/f).read_bytes()) for f in code_files}
         report={'model':'ideal_infinite_straight_current_wire',
                 'original_input_sha256':_sha(original_bytes),

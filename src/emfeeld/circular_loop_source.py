@@ -20,29 +20,22 @@ import math
 import numpy as np
 from scipy.constants import mu_0
 
-from .wire_magnetism import WireAxisError, _contains_raw_bool, _number, _vec
-
-_PI_DEC = Decimal(
-    "3.1415926535897932384626433832795028841971693993751058209749445923"
-    "0781640628620899862803482534211706798214808651328230664709384460"
-    "9550582231725359408128481117450284102701938521105559644622948954"
-    "9303819644288109756659334461284756482337867831652712019091456485"
-    "6692346034861045432664821339360726024914127372458700660631558817"
-    "4881520920962829254091715364367892590360011330530548820466521384"
-    "1469519415116094330572703657595919530921861173819326117931051185"
-    "4807446237996274956735188575272489122793818301194912983367336244"
-    "0656643086021394946395224737190702179860943702770539217176293176"
+from ._precision import (
+    PI_DEC as _PI_DEC,
+    RES_DEC as _RES_DEC,
+    dec_to_float_magnetic as _dec_to_float_checked,
+    frac_to_dec as _frac_to_dec,
 )
-_TINY = float(np.finfo(float).tiny)
-_SUBNORMAL_TOL_DEC = Decimal(8) * Decimal.from_float(math.ulp(1.0))
-_RES_DEC = Decimal(64) * Decimal.from_float(math.ulp(1.0))
+from ._validation import (
+    contains_raw_bool as _contains_raw_bool,
+    number as _number,
+    vec3 as _vec,
+)
+from .wire_magnetism import WireAxisError
+
 _BOUND_M = 1e5
 _ADAPTIVE_PRECS = (64, 128, 256, 512)
 _GUARD_DIGITS = 20
-
-
-def _frac_to_dec(value: Fraction) -> Decimal:
-    return Decimal(value.numerator) / Decimal(value.denominator)
 
 
 def _agm_ke(m_dec: Decimal, one_minus_m_dec: Decimal, prec: int) -> tuple[Decimal, Decimal]:
@@ -68,18 +61,6 @@ def _agm_ke(m_dec: Decimal, one_minus_m_dec: Decimal, prec: int) -> tuple[Decima
     k_val = _PI_DEC / (Decimal(2) * a)
     e_val = k_val * (Decimal(1) - s)
     return k_val, e_val
-
-
-def _dec_to_float_checked(comp_d: Decimal) -> float:
-    if comp_d == 0:
-        return 0.0
-    val = float(comp_d)
-    if not math.isfinite(val):
-        raise ValueError("nonrepresentable magnetic field")
-    if abs(val) < _TINY:
-        if val == 0.0 or abs(Decimal.from_float(val) / comp_d - Decimal(1)) > _SUBNORMAL_TOL_DEC:
-            raise ValueError("nonzero magnetic field component lost precision")
-    return val
 
 
 @dataclass(frozen=True)

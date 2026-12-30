@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -423,8 +422,11 @@ class DipoleLesson:
                 "charge_control_reference_C":self.charge_unit,"field_control_reference_N_C":self.field_unit}
 
 
-def _json(path,value):
-    Path(path).write_text(json.dumps(value,indent=2,allow_nan=False)+"\n",encoding="utf-8")
+from ._io import sha256_bytes as _sha, write_json
+
+
+def _json(path, value):
+    write_json(path, value, sort_keys=False)
 
 
 def save_snapshot(state,output,*,lesson=None,source_bytes=None,reference=None):
@@ -437,7 +439,7 @@ def save_snapshot(state,output,*,lesson=None,source_bytes=None,reference=None):
         raise ValueError("source_bytes must contain the original bytes")
     authored=None if source_bytes is None else parse_lesson(source_bytes)
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
-    sha=lambda b:hashlib.sha256(b).hexdigest()
+    sha=_sha
     try:
         _json(output/"started.json",{"execution_complete":False,"lesson":"electric_dipole_v1"})
         _json(output/"lesson.json",state.to_dict())
