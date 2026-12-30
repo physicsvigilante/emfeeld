@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -22,13 +21,11 @@ from .conductor_cavity import (ConductorCavity, K, MAX_OFFSET, load_lesson,
 from .output_safety import protect_saved_evidence
 
 
-def _sha(data):
-    return hashlib.sha256(data).hexdigest()
+from ._io import sha256_bytes as _sha, write_json
 
 
 def _json(path, value):
-    Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=True, allow_nan=False)+'\n',
-                          encoding='utf-8')
+    write_json(path, value, sort_keys=False)
 
 
 def save_snapshot(model, output, *, lesson=None, source_bytes=None, count=32):

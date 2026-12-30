@@ -35,20 +35,26 @@ import math
 
 from scipy.constants import epsilon_0
 
-from .grounded_plane import (
+from ._conductor_common import (
     BOUND_M,
     FreePointCharge,
-    _PI_DEC,
-    _RES_DEC,
-    _coulomb_k_dec,
-    _dec_to_float_checked,
-    _frac_to_dec,
-    _optional_records,
-    _sum_sqrt_terms_exact,
-    _unscaled_point_term_exact,
+    PI_DEC as _PI_DEC,
+    RES_DEC as _RES_DEC,
+    coulomb_k_dec as _coulomb_k_dec,
+    dec_to_float_checked as _dec_to_float_checked,
+    frac_to_dec as _frac_to_dec,
+    sum_sqrt_terms_exact as _sum_sqrt_terms_exact,
+    unscaled_point_term_exact as _unscaled_point_term_exact,
 )
-from .magnetic_probes import _keys, _records
-from .wire_magnetism import _float_token, _no_duplicate_pairs, _number, _vec
+from ._validation import (
+    check_keys as _keys,
+    float_token as _float_token,
+    no_duplicate_pairs as _no_duplicate_pairs,
+    number as _number,
+    optional_records as _optional_records,
+    records as _records,
+    vec3 as _vec,
+)
 
 MODEL_VERSION = 1
 KIND = "conducting_cavity"

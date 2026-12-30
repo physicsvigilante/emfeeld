@@ -767,9 +767,7 @@ def lower(revision, investigation, analysis, presentation):
                     'analysis_mode': mode, 'cached_cross_revision_results': False}
 
 
-def _inventory(path):
-    return {p.relative_to(path).as_posix(): sha256(p.read_bytes())
-            for p in sorted(path.rglob('*')) if p.is_file() and p != path/'integrity.json'}
+from ._io import file_inventory as _inventory
 
 
 def execute(store_path, reference_path, investigation_path, analysis_path, presentation_path,

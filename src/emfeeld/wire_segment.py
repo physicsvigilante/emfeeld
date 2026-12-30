@@ -16,17 +16,20 @@ import math
 import numpy as np
 from scipy.constants import mu_0
 
-from .wire_magnetism import WireAxisError, _contains_raw_bool, _number, _vec
+from ._precision import (
+    PI_DEC as _PI_DEC,
+    dec_to_float_magnetic as _dec_to_float_magnetic,
+    frac_to_dec as _frac_to_dec,
+)
+from ._validation import (
+    contains_raw_bool as _contains_raw_bool,
+    number as _number,
+    vec3 as _vec,
+)
+from .wire_magnetism import WireAxisError
 
-_PI_DEC = Decimal("3.1415926535897932384626433832795028841971693993751058209749445923")
-_TINY = float(np.finfo(float).tiny)
-_SUBNORMAL_TOL_DEC = Decimal(8) * Decimal.from_float(math.ulp(1.0))
 _RES_FRAC = Fraction(64 * math.ulp(1.0))
 _BOUND_M = 1e5
-
-
-def _frac_to_dec(value: Fraction) -> Decimal:
-    return Decimal(value.numerator) / Decimal(value.denominator)
 
 
 @dataclass(frozen=True)
@@ -114,20 +117,11 @@ class FiniteStraightWireSegment:
             for idx, cx in enumerate(cross):
                 if cx == 0:
                     continue
-                comp_d = factor_d * _frac_to_dec(cx)
-                val = float(comp_d)
-                if not math.isfinite(val):
-                    raise ValueError("nonrepresentable magnetic field")
-                if abs(val) < _TINY:
-                    if val == 0.0 or abs(Decimal.from_float(val) / comp_d - Decimal(1)) > _SUBNORMAL_TOL_DEC:
-                        raise ValueError("nonzero magnetic field component lost precision")
-                out[idx] = val
+                out[idx] = _dec_to_float_magnetic(factor_d * _frac_to_dec(cx))
         return (out[0], out[1], out[2])
 
     def field_at_decimal(self, exact_point: tuple[Fraction, Fraction, Fraction], min_prec: int = 64):
         """High-precision Decimal B vector at exact Fraction coordinates for cancellation refinement."""
-        from .circular_loop_source import _PI_DEC as _FULL_PI_DEC
-
         if self.current_A == 0.0:
             return (Decimal(0), Decimal(0), Decimal(0))
         a = tuple(Fraction(x) for x in self.start_m)
@@ -174,7 +168,7 @@ class FiniteStraightWireSegment:
             coeff_d = (
                 Decimal.from_float(mu_0)
                 * Decimal.from_float(self.current_A)
-                / (Decimal(4) * _FULL_PI_DEC)
+                / (Decimal(4) * _PI_DEC)
             )
             factor_d = coeff_d * (r1_d + r2_d) / (prod_d * sum_term)
             return tuple(Decimal(0) if cx == 0 else factor_d * _frac_to_dec(cx) for cx in cross)

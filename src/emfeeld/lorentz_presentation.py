@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .wire_magnetism import _float_token, _no_duplicate_pairs
+from ._validation import float_token as _float_token, no_duplicate_pairs as _no_duplicate_pairs
 
 PALETTE = (
     "#1f77b4",

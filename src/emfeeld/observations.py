@@ -33,9 +33,9 @@ from .plane_events import PlaneRequest, PlaneEvents, DIRECTIONS
 from .radial_events import RadialRequest, RadialEvents, DIRECTIONS as RADIAL_DIRECTIONS
 from .turning_events import TurningRequest, TurningEvents, EXTREMA
 from .rest_turning_events import RestTurningRequest, RestTurningEvents, POLICY as REST_POLICY
+from ._validation import ID_PATTERN
 
 TYPES = ("field", "potential", "force", "potential_difference")
-ID_PATTERN = r"[A-Za-z][A-Za-z0-9_.-]{0,63}"
 
 
 def _number(value: Any, name: str, *, positive: bool = False) -> float:

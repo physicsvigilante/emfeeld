@@ -14,50 +14,19 @@ from pathlib import Path
 import numpy as np
 from scipy.constants import mu_0
 
+from ._precision import PI_DEC as _PI_DEC, frac_to_dec as _frac_to_dec
+from ._validation import (
+    contains_raw_bool as _contains_raw_bool,
+    float_token as _float_token,
+    no_duplicate_pairs as _no_duplicate_pairs,
+    number as _number,
+    vec3 as _vec,
+)
+
 VERSION = 1
 TYPE = 'ideal_infinite_straight_current_wire'
 _KEYS = {'lesson_version', 'lesson_type', 'origin_m', 'axis_direction',
          'current_A', 'loop_radius_m', 'samples_per_loop'}
-
-
-def _float_token(token: str) -> float:
-    val = float(token)
-    # JSON has already validated the grammar. Inspect the significand rather
-    # than parsing an exponent that may exceed even Decimal's range.
-    if not math.isfinite(val) or (val == 0 and any(
-            c in '123456789' for c in token.lower().partition('e')[0])):
-        raise ValueError('magnetic wire JSON number not representable as float64: ' + token)
-    return val
-
-
-def _number(value, name):
-    if type(value) not in (int, float):
-        raise ValueError(name + ' must be a finite JSON number, not bool or string')
-    try:
-        v = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(name + ' is not representable as a number') from exc
-    if not math.isfinite(v):
-        raise ValueError(name + ' must be finite')
-    return v
-
-
-def _vec(value, name, limit):
-    if type(value) not in (list, tuple) or len(value) != 3:
-        raise ValueError(name + ' must be a three-vector')
-    a = tuple(_number(x, name) for x in value)
-    if any(abs(x) > limit for x in a):
-        raise ValueError(name + ' outside bounded lesson domain')
-    return a
-
-
-def _no_duplicate_pairs(pairs):
-    result = {}
-    for k, v in pairs:
-        if k in result:
-            raise ValueError('duplicate JSON key: ' + k)
-        result[k] = v
-    return result
 
 
 class WireAxisError(ValueError):
@@ -122,7 +91,6 @@ class InfiniteStraightWire:
     def field_at_decimal(self, exact_position_m, min_prec: int = 64):
         """High-precision Decimal B vector at exact Fraction coordinates for cancellation refinement."""
         from decimal import Decimal, localcontext
-        from .circular_loop_source import _PI_DEC, _frac_to_dec
 
         if self.current_A == 0:
             return (Decimal(0), Decimal(0), Decimal(0))
@@ -209,25 +177,6 @@ def basis(state: WireState):
     e1 /= np.linalg.norm(e1)
     e2 = np.cross(u, e1)
     return u, e1, e2
-
-
-def _contains_raw_bool(value):
-    """Reject Python/NumPy booleans before NumPy upcasts mixed vectors.
-
-    An existing integer ndarray cannot reveal whether its maker previously
-    converted a boolean; this protects the direct public probe entry point.
-    """
-    if isinstance(value, (bool, np.bool_)):
-        return True
-    if isinstance(value, np.ndarray):
-        if value.dtype.kind == 'b':
-            return True
-        if value.dtype.kind == 'O':
-            return any(_contains_raw_bool(item) for item in value.flat)
-        return False
-    if isinstance(value, (list, tuple)):
-        return any(_contains_raw_bool(item) for item in value)
-    return False
 
 
 def _evaluate_exact_points(state: InfiniteStraightWire, exact_points):

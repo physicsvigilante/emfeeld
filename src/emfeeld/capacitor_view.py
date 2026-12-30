@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-import hashlib
 import json
 import platform
 from pathlib import Path
@@ -20,12 +19,7 @@ from .capacitor_presentation import prepare
 from .output_safety import protect_saved_evidence
 
 
-def _json(path, data):
-    Path(path).write_text(json.dumps(data,indent=2,allow_nan=False,sort_keys=True)+'\n',encoding='utf-8')
-
-
-def _sha(b):
-    return hashlib.sha256(b).hexdigest()
+from ._io import sha256_bytes as _sha, write_json as _json
 
 
 def _window(size):

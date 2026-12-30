@@ -189,9 +189,7 @@ def _separation(req,indexed):
             'meaning':'separation of independently modeled test bodies at identical saved time; no interparticle force'}
 
 
-def _inventory(output):
-    return {p.relative_to(output).as_posix():sha256(p.read_bytes())
-            for p in sorted(output.rglob('*')) if p.is_file() and p!=output/'integrity.json'}
+from ._io import file_inventory as _inventory
 
 
 def derive(request_path, *, using, output):

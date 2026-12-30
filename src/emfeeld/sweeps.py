@@ -23,10 +23,7 @@ SUPPORTED_KINDS = ('electric', 'gravity', 'static_magnetic_field', 'static_elect
 _CAPTURED_SETTINGS = ('investigation.json', 'analysis.json', 'presentation.json')
 
 
-def _inventory(folder: Path):
-    return {p.relative_to(folder).as_posix(): sha256(p.read_bytes())
-            for p in sorted(folder.rglob('*'))
-            if p.is_file() and p != folder / 'integrity.json'}
+from ._io import file_inventory as _inventory
 
 
 def _same_value(a, b):

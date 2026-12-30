@@ -423,8 +423,11 @@ class DipoleLesson:
                 "charge_control_reference_C":self.charge_unit,"field_control_reference_N_C":self.field_unit}
 
 
-def _json(path,value):
-    Path(path).write_text(json.dumps(value,indent=2,allow_nan=False)+"\n",encoding="utf-8")
+from ._io import write_json
+
+
+def _json(path, value):
+    write_json(path, value, sort_keys=False)
 
 
 def save_snapshot(state,output,*,lesson=None,source_bytes=None,reference=None):

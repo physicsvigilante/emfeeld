@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -24,8 +23,7 @@ def _write_json(path, value):
                           encoding="utf-8")
 
 
-def _sha(raw):
-    return hashlib.sha256(raw).hexdigest()
+from ._io import sha256_bytes as _sha
 
 
 class CircularLoopLesson:
