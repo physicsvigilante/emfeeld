@@ -167,8 +167,18 @@ def test_lesson_snapshot_code_hashes_include_shared_plumbing(tmp_path):
     circ_rep = circular_loop_view.save_snapshot(
         circular_loop_magnetism.CircularLoopState(), tmp_path / "circ"
     )
-    assert "_io.py" in circ_rep["source_code_sha256"]
-    assert circ_rep["source_code_sha256"]["_io.py"] == _io.sha256_bytes((SRC / "_io.py").read_bytes())
+    for name in (
+        "circular_loop_magnetism.py",
+        "circular_loop_presentation.py",
+        "circular_loop_source.py",
+        "circular_loop_view.py",
+        "wire_magnetism.py",
+        "_io.py",
+        "_precision.py",
+        "_validation.py",
+    ):
+        assert name in circ_rep["source_code_sha256"]
+        assert circ_rep["source_code_sha256"][name] == _io.sha256_bytes((SRC / name).read_bytes())
 
     rect_rep = rectangular_loop_view.save_snapshot(
         rectangular_loop_torque.RectangularLoopState(), tmp_path / "rect"

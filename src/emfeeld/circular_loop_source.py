@@ -297,3 +297,26 @@ class CircularCurrentLoop:
             return (0.0, 0.0, 0.0)
         exact_point = tuple(Fraction(x) for x in coords)
         return self._evaluate_exact_point(exact_point)
+
+    def axis_field(self, z_m: float) -> np.ndarray:
+        """Exact on-axis magnetic field B(z) in tesla at signed offset z_m along unit_normal."""
+        z = _number(z_m, "z_m")
+        if abs(z) > _BOUND_M:
+            raise ValueError("z_m outside bounded coordinate range")
+        if self.current_A == 0.0:
+            return np.zeros(3, dtype=float)
+        n_frac = tuple(Fraction(x) for x in self.normal)
+        n_sq = sum(c * c for c in n_frac)
+        with localcontext() as ctx:
+            ctx.prec = 64
+            n_norm = _frac_to_dec(n_sq).sqrt()
+            n_unit = tuple(_frac_to_dec(c) / n_norm for c in n_frac)
+            a_d = Decimal.from_float(self.radius_m)
+            z_d = Decimal.from_float(z)
+            r2_axis = a_d * a_d + z_d * z_d
+            r_axis = r2_axis.sqrt()
+            mu0_d = _frac_to_dec(Fraction(mu_0))
+            curr_d = _frac_to_dec(Fraction(self.current_A))
+            bz_d = (mu0_d * curr_d * a_d * a_d) / (Decimal(2) * r2_axis * r_axis)
+            b_vec = tuple(_dec_to_float_checked(bz_d * nu) for nu in n_unit)
+        return np.asarray(b_vec, dtype=float)

@@ -17,6 +17,9 @@ python -m emfeeld explore SPEC.json --output output/explore-001
 
 # Cryptographically and semantically verify a sealed explore output directory
 python -m emfeeld explore --inspect output/explore-001
+
+# Open or render a recorded 3D view of a render-ready explore baseline (read-only; never re-solves)
+python -m emfeeld view output/explore-001 [--screenshot frame.png] [--sample-index 5]
 ```
 
 Python API (also re-exported from top-level `emfeeld`):

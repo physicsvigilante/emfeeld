@@ -20,7 +20,7 @@ python -m emfeeld validate examples/electric_composition.json
 python -m emfeeld.observations examples/observations/gravity_composition.json --output output/gravity-probes.json
 ```
 
-For the optional desktop viewer, install `python -m pip install -e ".[view]"` in that same environment, then run `python -m emfeeld view examples/ideal_sun.json`. PyVista/VTK needs a working graphics backend even for screenshots. Calculations and headless tests do not require it. On Windows, an explicit executable is `.venv\Scripts\python.exe`; on Linux/macOS it is `.venv/bin/python`.
+For the optional desktop viewer, install `python -m pip install -e ".[view]"` in that same environment, then run `python -m emfeeld view TARGET` where `TARGET` is a scene JSON (`examples/ideal_sun.json`), an observation packet JSON (`examples/observations/gravity_composition.json`), a `lorentz_motion` model or saved report JSON, or a sealed render-ready `model_runs` / `explore` directory (recorded runs and saved reports are strictly read-only playback and never re-solve). PyVista/VTK needs a working graphics backend even for screenshots. Calculations and headless tests do not require it. On Windows, an explicit executable is `.venv\Scripts\python.exe`; on Linux/macOS it is `.venv/bin/python`.
 
 ## Capability map and scientific boundaries
 

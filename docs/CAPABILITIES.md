@@ -56,9 +56,11 @@ python -m emfeeld.observations packet.json --output output/result.json
 
 Inspect individual statuses, units, shapes and numerical diagnostics. Exit code
 zero can include `no_event`: it is not by itself a successful answer to a crossing
-question. For a visual preview, save the packet's `scene` object separately and
-pass that scene file to `python -m emfeeld view`; the viewer does not accept the
-observation-packet wrapper directly. Use a separate hash-locked reference manifest
+question. For a visual preview, pass the observation packet directly to
+`python -m emfeeld view packet.json` (which validates the full packet before
+displaying its embedded `scene`; standalone `scene` JSON, `lorentz_motion`
+models/saved reports, and sealed render-ready `model_runs`/`explore` directories
+are also supported). Use a separate hash-locked reference manifest
 with `tools/replay_packets.py` for verification. See `AUTHORING_WORKFLOW.md`.
 
 ## Two runnable examples
