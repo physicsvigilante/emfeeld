@@ -30,10 +30,10 @@ on:
 permissions:
   contents: read
 jobs:
-  qualify:
-    name: ${{ matrix.os }} / Python 3.13.5
+  core-tests:
+    name: ${{ matrix.os }} / core-tests / Python 3.13.5
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -170,10 +170,149 @@ jobs:
           python -m emfeeld run examples/ideal_sun.json --output output/release-candidate/ideal_sun.npz 2>&1 | tee output/release-candidate/sun-run.log
           python -m emfeeld.observations pilots/authorability_v6/first_attempt/NUM18-THREED-EX.json --output output/release-candidate/num18.json 2>&1 | tee output/release-candidate/observation.log
           python -m compileall -q src tests tools verification
-      - name: Real PyVista regression tests
+      - name: Preserve both success and failure evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc-core-tests-${{ matrix.os }}-${{ github.sha }}
+          path: output/release-candidate/
+          retention-days: 30
+          if-no-files-found: warn
+
+  viewer-tests:
+    name: ${{ matrix.os }} / viewer-tests ${{ matrix.shard }}/3 / Python 3.13.5
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        shard: [1, 2, 3]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYVISTA_OFF_SCREEN: 'true'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13.5'
+      - name: Configure software OpenGL on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libopengl0
+          echo 'VTK_DEFAULT_OPENGL_WINDOW=vtkEGLRenderWindow' >> "$GITHUB_ENV"
+          echo 'LIBGL_ALWAYS_SOFTWARE=1' >> "$GITHUB_ENV"
+      - name: Configure Windows Mesa3D offscreen rendering (CI only)
+        if: runner.os == 'Windows'
+        uses: pyvista/setup-headless-display-action@10e6efb97af3cd1523828f0e22c39f0e4567f3e4
+        with:
+          install-mesa3d-offscreen: 'true'
+          mesa3d-release: '24.3.0'
+      - name: Install declared dependencies from a fresh checkout
         run: |
           set -euo pipefail
-          python -m pytest -q -W error viewer_tests 2>&1 | tee output/release-candidate/viewer-tests.log
+          mkdir -p output/release-candidate
+          python -m pip install -e ".[dev,view]" 2>&1 | tee output/release-candidate/install.log
+          python -m pip check
+          python -m pip freeze > output/release-candidate/pip-freeze.txt
+          python --version > output/release-candidate/python.txt
+          git rev-parse HEAD > output/release-candidate/head-sha.txt
+      - name: Real PyVista regression tests (shard ${{ matrix.shard }}/3)
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: '3'
+        run: |
+          set -euo pipefail
+          python - <<'PY' 2>&1 | tee output/release-candidate/viewer-tests.log
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          shard = int(os.environ['SHARD_INDEX'])
+          total = int(os.environ['SHARD_TOTAL'])
+          assert 1 <= shard <= total, f'invalid shard {shard}/{total}'
+          all_files = sorted(
+              p.as_posix()
+              for p in Path('viewer_tests').rglob('*.py')
+              if '__pycache__' not in p.parts
+              and (p.name.startswith('test_') or p.name.endswith('_test.py'))
+          )
+          assert all_files, 'no viewer_tests test files found'
+          partition = [all_files[i::total] for i in range(total)]
+          assert sum(len(part) for part in partition) == len(all_files)
+          assert sorted(item for part in partition for item in part) == all_files
+          selected = partition[shard - 1]
+          assert selected, f'viewer_tests shard {shard}/{total} is empty'
+          Path('output/release-candidate/viewer-shard-files.txt').write_text(
+              '\n'.join(selected) + '\n',
+              encoding='utf-8',
+          )
+          print(f'Running viewer_tests shard {shard}/{total} ({len(selected)}/{len(all_files)} files):')
+          for item in selected:
+              print(f'  {item}')
+          sys.stdout.flush()
+          proc = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-W', 'error', *selected])
+          sys.exit(proc.returncode)
+          PY
+      - name: Preserve both success and failure evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc-viewer-tests-${{ matrix.os }}-shard${{ matrix.shard }}-${{ github.sha }}
+          path: output/release-candidate/
+          retention-days: 30
+          if-no-files-found: warn
+
+  qualifications-core:
+    name: ${{ matrix.os }} / qualifications-core / Python 3.13.5
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYVISTA_OFF_SCREEN: 'true'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13.5'
+      - name: Configure software OpenGL on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libopengl0
+          echo 'VTK_DEFAULT_OPENGL_WINDOW=vtkEGLRenderWindow' >> "$GITHUB_ENV"
+          echo 'LIBGL_ALWAYS_SOFTWARE=1' >> "$GITHUB_ENV"
+      - name: Configure Windows Mesa3D offscreen rendering (CI only)
+        if: runner.os == 'Windows'
+        uses: pyvista/setup-headless-display-action@10e6efb97af3cd1523828f0e22c39f0e4567f3e4
+        with:
+          install-mesa3d-offscreen: 'true'
+          mesa3d-release: '24.3.0'
+      - name: Install declared dependencies from a fresh checkout
+        run: |
+          set -euo pipefail
+          mkdir -p output/release-candidate
+          python -m pip install -e ".[dev,view]" 2>&1 | tee output/release-candidate/install.log
+          python -m pip check
+          python -m pip freeze > output/release-candidate/pip-freeze.txt
+          python --version > output/release-candidate/python.txt
+          git rev-parse HEAD > output/release-candidate/head-sha.txt
       - name: Real source/field/trajectory renders and slider events
         run: |
           set -euo pipefail
@@ -211,6 +350,58 @@ jobs:
           python verification/check_structural_runs.py output/release-candidate/structural --output output/release-candidate/structural-reference.json
           python tools/qualify_structural_revisions.py --cases examples/structural_revisions/reserved_cases.json --output output/release-candidate/structural-transfer --render 2>&1 | tee output/release-candidate/structural-transfer.log
           python verification/check_structural_runs.py output/release-candidate/structural-transfer --output output/release-candidate/structural-transfer-reference.json
+      - name: Preserve both success and failure evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc-qual-core-${{ matrix.os }}-${{ github.sha }}
+          path: output/release-candidate/
+          retention-days: 30
+          if-no-files-found: warn
+
+  qualifications-investigations:
+    name: ${{ matrix.os }} / qualifications-investigations / Python 3.13.5
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYVISTA_OFF_SCREEN: 'true'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13.5'
+      - name: Configure software OpenGL on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libopengl0
+          echo 'VTK_DEFAULT_OPENGL_WINDOW=vtkEGLRenderWindow' >> "$GITHUB_ENV"
+          echo 'LIBGL_ALWAYS_SOFTWARE=1' >> "$GITHUB_ENV"
+      - name: Configure Windows Mesa3D offscreen rendering (CI only)
+        if: runner.os == 'Windows'
+        uses: pyvista/setup-headless-display-action@10e6efb97af3cd1523828f0e22c39f0e4567f3e4
+        with:
+          install-mesa3d-offscreen: 'true'
+          mesa3d-release: '24.3.0'
+      - name: Install declared dependencies from a fresh checkout
+        run: |
+          set -euo pipefail
+          mkdir -p output/release-candidate
+          python -m pip install -e ".[dev,view]" 2>&1 | tee output/release-candidate/install.log
+          python -m pip check
+          python -m pip freeze > output/release-candidate/pip-freeze.txt
+          python --version > output/release-candidate/python.txt
+          git rev-parse HEAD > output/release-candidate/head-sha.txt
       - name: Reusable investigation sweeps and separate physical references
         run: |
           set -euo pipefail
@@ -221,7 +412,6 @@ jobs:
       - name: Sealed derived observations with separate physical references
         run: |
           set -euo pipefail
-          python -m pytest -q -W error tests/test_derived_observations.py 2>&1 | tee output/release-candidate/derived-tests.log
           python tools/qualify_derived_observations.py --source output/release-candidate --output output/release-candidate/derived-001 2>&1 | tee output/release-candidate/derived-reference.log
       - name: Independent test-particle structural revisions and physics references
         run: |
@@ -231,19 +421,16 @@ jobs:
       - name: Atomic scenario revisions and separate physical references
         run: |
           set -euo pipefail
-          python -m pytest -q -W error tests/test_atomic_revisions.py 2>&1 | tee output/release-candidate/atomic-tests.log
           python tools/qualify_atomic_revisions.py --output output/release-candidate/atomic-revisions --render 2>&1 | tee output/release-candidate/atomic-revisions.log
           python verification/check_atomic_revision_runs.py output/release-candidate/atomic-revisions --report output/release-candidate/atomic-revisions-reference.json 2>&1 | tee output/release-candidate/atomic-revisions-reference.log
       - name: Sealed cross-scenario comparisons and separate physical references
         run: |
           set -euo pipefail
-          python -m pytest -q -W error tests/test_scenario_comparisons.py 2>&1 | tee output/release-candidate/scenario-comparison-tests.log
           python tools/qualify_scenario_comparisons.py --output output/release-candidate/scenario-comparisons 2>&1 | tee output/release-candidate/scenario-comparisons.log
           python verification/check_scenario_comparison_runs.py output/release-candidate/scenario-comparisons --report output/release-candidate/scenario-comparison-reference.json 2>&1 | tee output/release-candidate/scenario-comparison-reference.log
       - name: Bounded scenario ensembles and separate physical references
         run: |
           set -euo pipefail
-          python -m pytest -q -W error tests/test_scenario_ensembles.py 2>&1 | tee output/release-candidate/scenario-ensemble-tests.log
           python tools/qualify_scenario_ensembles.py --output output/release-candidate/scenario-ensembles 2>&1 | tee output/release-candidate/scenario-ensembles.log
           python verification/check_scenario_ensemble_runs.py output/release-candidate/scenario-ensembles --report output/release-candidate/scenario-ensemble-reference.json 2>&1 | tee output/release-candidate/scenario-ensemble-reference.log
       - name: Project verified signed ensemble measurements without new physics or writes
@@ -312,7 +499,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: rc-${{ matrix.os }}-${{ github.sha }}
+          name: rc-qual-investigations-${{ matrix.os }}-${{ github.sha }}
           path: output/release-candidate/
           retention-days: 30
           if-no-files-found: warn
