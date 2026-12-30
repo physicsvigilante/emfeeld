@@ -39,7 +39,7 @@ For the optional desktop viewer, install `python -m pip install -e ".[view]"` in
 | Lorentz motion | DOP853 integration of independent nonrelativistic test charges in static prescribed magnetic or crossed E+B fields (`python -m emfeeld lorentz-motion`) with optional read-only 3D playback (`python -m emfeeld.lorentz_view`) and V2 energy balance diagnostics. | Fixed prescribed vacuum sources; static B does zero work ($U = q V_{\text{electric}}$); recorded playback never re-solves; no backreaction, radiation, collisions, relativistic dynamics or shell/plane crossings. See [V1 Lorentz motion contract and example](docs/LORENTZ_MOTION_V1.md). |
 | Events | Bounded plane/radial crossings and local radial turning observations, including the explicit rest-launch policy | Numerical first-detected events, not a proof that every crossing exists/was found or that a local extremum is global. |
 | Numerical checks | Recorded energy exchange diagnostics; baseline/refined comparisons in teaching studies | Checks are not certified global error bounds or independent physical interpretation. |
-| Reusable systems | Immutable named model revisions; source/particle insertion/removal; atomic 2-4-change V3 proposals | Exact parent and stable IDs; new observations/settings need not create a new physical model. `model apply` supports V1, V2, and V3 proposals across all supported kinds. |
+| Reusable systems | Immutable named model revisions; source/particle insertion/removal; atomic 2-4-change V3 proposals; single-document `emfeeld explore` declarative facade | Exact parent and stable IDs; new observations/settings need not create a new physical model. `model apply` supports V1, V2, and V3 proposals across all supported kinds. `emfeeld explore` compiles onto the existing immutable backends without a second store or solver. |
 | Investigations | Bounded authored sweeps; derived ratios/separations; signed cross-scenario comparisons; sibling ensembles with a fresh baseline | Hypotheses are not physical time transitions. Unavailable operands remain typed `null`, and partial status is not upgraded by filtering. |
 | Evidence | Captured input bytes, source hashes, sealed runs, read-only measurement projection and escaped Markdown tables | Hash receipts detect drift; unkeyed hashes do not authenticate a maliciously rewritten history or external teacher identity. |
 | Visualization | Source geometry, potential slice, field-direction arrows, recorded trajectories, play/pause/seek/sample step, screenshots | Equal-length arrows show direction, markers are schematic. The cavity lesson traces field lines and the Gauss lesson shows face and closed-surface flux with prediction and reveal. General 3D equipotential surfaces remain unsupported. Manual Windows interaction is not established by offscreen CI. |
@@ -69,12 +69,15 @@ The [question-first contract](docs/QUESTION_FIRST_TRIAL_V1.md) qualifies explici
 [Named model revisions](docs/MODEL_REVISIONS_IMPLEMENTATION.md) keep physical state, investigation, numerical settings and presentation distinct. Read [source revisions](docs/STRUCTURAL_SOURCE_REVISIONS_V1.md), [particle revisions](docs/PARTICLE_STRUCTURAL_REVISIONS_V1.md), [atomic scenarios](docs/ATOMIC_SCENARIO_REVISIONS_V1.md) and [LLM-directed exploration](docs/LLM_DIRECTED_EXPLORATION.md).
 
 ```sh
+python -m emfeeld explore SPEC.json --validate-only
+python -m emfeeld explore SPEC.json --output runs/explore-001
+python -m emfeeld explore --inspect runs/explore-001
 python -m emfeeld model --help
 python -m emfeeld model apply revision.json --store my-model --using runs/root-motion --output runs/change-001 --view
 python -m emfeeld.scenario_ensembles --help
 ```
 
-The `apply` example requires an existing native store, an explicit pinned-parent V1/V2/V3 proposal and an integrity-checked same-root prior run; it is not a no-input quick start. It reuses settings, **never** the previous numerical pass. For other interfaces see [sweeps](docs/INVESTIGATION_SWEEPS_V1.md), [derived observations](docs/DERIVED_OBSERVATIONS_V1.md), [comparisons](docs/SEALED_CROSS_SCENARIO_COMPARISON_V1.md) and [ensembles](docs/BOUNDED_SCENARIO_ENSEMBLE_V1.md).
+For LLM-assisted and single-file workflows, see [the declarative explore facade](docs/EXPLORE_FACADE_V1.md) (`emfeeld.run_explore` / `python -m emfeeld explore`), which compiles one `explore_version: 1` document onto the immutable `ModelStore`/`model_runs`/`model_cli`/`sweeps` or conductor image backends. The `apply` example requires an existing native store, an explicit pinned-parent V1/V2/V3 proposal and an integrity-checked same-root prior run; it is not a no-input quick start. It reuses settings, **never** the previous numerical pass. For other interfaces see [sweeps](docs/INVESTIGATION_SWEEPS_V1.md), [derived observations](docs/DERIVED_OBSERVATIONS_V1.md), [comparisons](docs/SEALED_CROSS_SCENARIO_COMPARISON_V1.md) and [ensembles](docs/BOUNDED_SCENARIO_ENSEMBLE_V1.md).
 
 Completed ensembles can be inspected without another solve:
 

@@ -81,8 +81,11 @@ def main(argv=None):
     if argv and argv[0] == "model":
         from .model_cli import main as model_main
         return model_main(argv[1:])
+    if argv and argv[0] == "explore":
+        from .explore import main as explore_main
+        return explore_main(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__,
-        epilog="Named models: python -m emfeeld model --help")
+        epilog="Named models: python -m emfeeld model --help | Declarative explore: python -m emfeeld explore --help")
     parser.add_argument("command", choices=("validate", "run", "view", "capabilities", "magnetic-field", "lorentz-motion", "grounded-plane", "conducting-sphere", "conducting-cavity"))
     parser.add_argument("scene", type=Path, nargs="?")
     parser.add_argument("--output", type=Path, help="NPZ for run, JSON for capabilities, magnetic-field, lorentz-motion, grounded-plane, conducting-sphere or conducting-cavity")
