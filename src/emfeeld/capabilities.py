@@ -17,15 +17,24 @@ from .fields import KINDS
 from .scene import REGISTRY, SCENE_REQUIRED, SCENE_OPTIONAL, source_keys, source_from_dict
 from .observations import TYPES, ID_PATTERN
 from .magnetic_probes import SOURCE_TYPES as MAGNETIC_SOURCE_TYPES
-from .model_revisions import (LORENTZ_ELECTRIC_SOURCE_TYPES,
+from .model_revisions import (INTENTS,
+                              LORENTZ_ELECTRIC_SOURCE_TYPES,
                               MAGNETIC_SOURCE_TYPES as NAMED_MAGNETIC_SOURCE_TYPES,
+                              ORIGINS,
+                              REQUIREMENTS,
                               STATIC_ELECTRIC_SOURCE_TYPES,
                               allowed_property_edits)
 from .sweeps import SUPPORTED_KINDS as SWEEP_SUPPORTED_KINDS
 from .explore import (
     CONDUCTOR_KINDS as EXPLORE_CONDUCTOR_KINDS,
+    CONDUCTOR_REQUIREMENTS as EXPLORE_CONDUCTOR_REQUIREMENTS,
     EXPLORE_VERSION,
     NAMED_MODEL_KINDS as EXPLORE_NAMED_MODEL_KINDS,
+    _ALLOWED_SWEEP_INTENTS as EXPLORE_SWEEP_INTENTS,
+    _ALLOWED_SWEEP_ORIGINS as EXPLORE_SWEEP_ORIGINS,
+    _REPLACE_PROPERTY_CATEGORIES as EXPLORE_REPLACE_CATEGORIES,
+    _TOP_LEVEL_ORIGINS as EXPLORE_TOP_LEVEL_ORIGINS,
+    _VARIANT_OPERATIONS as EXPLORE_VARIANT_OPERATIONS,
 )
 from .trajectory_samples import QUANTITIES, SOLVER_SETTINGS
 from .plane_events import DIRECTIONS
@@ -418,6 +427,66 @@ def get_capabilities() -> dict:
             'optional_named_model_keys': ['observations (required for named models)', 'analysis', 'presentation', 'variants (1..8)', 'sweeps (1..8)'],
             'named_model_kinds': list(EXPLORE_NAMED_MODEL_KINDS),
             'conductor_kinds': list(EXPLORE_CONDUCTOR_KINDS),
+            'provenance_schema': {
+                'required': ['origin', 'reason', 'evidence (nonempty string)'],
+                'top_level_origins': list(EXPLORE_TOP_LEVEL_ORIGINS),
+                'change_or_variant_origins': list(ORIGINS),
+                'sweep_origins': list(EXPLORE_SWEEP_ORIGINS),
+            },
+            'interpretation_schema': {
+                'required': ['statement', 'assumptions (list of strings)', 'unresolved (list of {description, affects})', 'scenario_intent'],
+                'optional': ['requirements (nonempty list of strings)'],
+                'scenario_intents': list(INTENTS),
+                'unresolved_affects': ['all', 'static', 'trajectory'],
+                'default_requirements': {
+                    'named_model': list(REQUIREMENTS),
+                    'conductor': list(EXPLORE_CONDUCTOR_REQUIREMENTS),
+                },
+            },
+            'model_keys_by_kind': {
+                'electric': {'required': ['sources'], 'optional': ['particles']},
+                'gravity': {'required': ['sources'], 'optional': ['particles']},
+                'static_magnetic_field': {'required': ['sources'], 'optional': []},
+                'static_electromagnetic_field': {
+                    'required': ['magnetic_sources', 'electric_sources'],
+                    'optional': [],
+                    'note': 'Uses magnetic_sources + electric_sources (not native V3 sources).',
+                },
+                'lorentz_motion': {
+                    'required': ['magnetic_sources', 'particles'],
+                    'optional': ['electric_sources'],
+                    'note': 'Put duration_s and samples in top-level analysis (mode="trajectory"), not model.time.',
+                },
+                'grounded_conducting_plane': {
+                    'required': ['plane', 'free_charges'],
+                    'optional': ['probes', 'surface_probes', 'charge_force_observations'],
+                },
+                'conducting_sphere': {
+                    'required': ['sphere', 'free_charges'],
+                    'optional': ['probes', 'surface_probes', 'charge_force_observations'],
+                },
+                'conducting_cavity': {
+                    'required': ['cavity', 'free_charges'],
+                    'optional': ['probes', 'surface_probes', 'charge_force_observations'],
+                },
+            },
+            'variant_schema': {
+                'required': ['id', 'scenario_intent', 'changes (1..4)'],
+                'optional': ['provenance', 'presentation'],
+                'scenario_intents': list(INTENTS),
+                'operations': list(EXPLORE_VARIANT_OPERATIONS),
+                'expected_roles': ['source', 'particle'],
+                'replace_property_categories': list(EXPLORE_REPLACE_CATEGORIES),
+                'structural_change_rules': 'add_source/remove_source/add_particle/remove_particle require category="structural_change" and expected_role="source" or "particle"; add_source.source and add_particle.particle must omit "id" (use change.target_id).',
+            },
+            'sweep_schema': {
+                'required': ['id', 'target_id', 'expected_role', 'category', 'property', 'values', 'scenario_intent'],
+                'optional': ['expected_value', 'provenance'],
+                'expected_roles': ['source', 'particle'],
+                'categories': list(EXPLORE_REPLACE_CATEGORIES),
+                'scenario_intents': list(EXPLORE_SWEEP_INTENTS),
+                'provenance_origins': list(EXPLORE_SWEEP_ORIGINS),
+            },
             'semantics': 'Compiles one strict explore_version: 1 document onto existing immutable ModelStore/model_runs/model_cli/sweeps or conductor image backends inside a fresh sealed output directory; no second store, no second solver, and no hidden physics assumptions.',
             'defaults_disclosed': 'Any facade defaults (static analysis mode, default DOP853 checks, display bounds_m, default requirements, or root-pinned expected_value lookups) are explicitly listed in defaults_applied and written into compiled/ artifacts.',
         },

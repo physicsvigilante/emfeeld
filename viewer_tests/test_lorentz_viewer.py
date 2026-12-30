@@ -225,3 +225,79 @@ def test_real_pyvista_frames_tilted_circular_loop(tmp_path):
         assert zmin <= ab[4] and ab[5] <= zmax
     finally:
         plot.close()
+
+
+def test_real_pyvista_uniform_cues_inside_bounds_and_hud_wraps(tmp_path):
+    """Uniform B and E schematic arrows stay strictly inside bounds_m and long title/Source wrap."""
+    from dataclasses import replace
+    from emfeeld.lorentz_presentation import prepare_from_report
+    from emfeeld.lorentz_view import _format_hud, _wrap_text
+
+    # Exact P09 crossed-field geometry (B = +z, E = +x) plus long model/source strings
+    model = {
+        "model_version": 1,
+        "kind": "lorentz_motion",
+        "magnetic_sources": [{"id": "B0", "type": "uniform_magnetic_field", "B_T": [0.0, 0.0, 1.0]}],
+        "electric_sources": [{"id": "E0", "type": "uniform", "field_N_C": [1.0, 0.0, 0.0]}],
+        "particles": [
+            {"id": "ion", "mass_kg": 1.0, "charge_C": 1.0, "position_m": [0.0, 0.0, 0.0], "velocity_m_s": [0.0, 0.0, 0.0]}
+        ],
+        "time": {"duration_s": 6.283185307179586, "samples": 21},
+    }
+    report = lorentz_dynamics.evaluate(json.dumps(model).encode("utf-8"))
+    pres = replace(
+        prepare_from_report(
+            report,
+            source_model=model,
+            source_mode="Model p09_crossed_eb_cycloid_ion / var-negative_ion / var-negative_ion (recorded; no re-solve)",
+            title="Model: p09_crossed_eb_cycloid_ion  Revision: var-negative_ion  Run: var-negative_ion",
+        ),
+        bounds_m=(-3.0, 3.0, -7.5, 1.0, -2.0, 2.0),
+    )
+
+    hud_text = _format_hud(pres, pres.frame(0), "Paused")
+    assert all(len(line) <= 60 for line in hud_text.splitlines())
+    source_lines = [line for line in hud_text.splitlines()[:4] if line.strip()]
+    assert len(source_lines) >= 2 and source_lines[0].startswith("Source: ")
+    wrapped_title = _wrap_text(pres.title, 44)
+    assert "\n" in wrapped_title and "|" not in wrapped_title
+    assert all(len(line) <= 44 for line in wrapped_title.splitlines())
+
+    plot = render_lorentz_pyvista(pres, off_screen=True)
+    try:
+        plot.subplot(0, 0)
+        b_actor = plot.renderer.actors.get("lorentz_uniform_cue_magnetic_B0")
+        e_actor = plot.renderer.actors.get("lorentz_uniform_cue_electric_E0")
+        assert b_actor is not None and e_actor is not None
+        xmin, xmax, ymin, ymax, zmin, zmax = pres.bounds_m
+        for actor in (b_actor, e_actor):
+            ab = actor.bounds
+            assert xmin <= ab[0] and ab[1] <= xmax
+            assert ymin <= ab[2] and ab[3] <= ymax
+            assert zmin <= ab[4] and ab[5] <= zmax
+        # Confirm the two cue arrows are separated (not stacked on top of each other)
+        b_center = [(b_actor.bounds[0] + b_actor.bounds[1]) / 2, (b_actor.bounds[2] + b_actor.bounds[3]) / 2, (b_actor.bounds[4] + b_actor.bounds[5]) / 2]
+        e_center = [(e_actor.bounds[0] + e_actor.bounds[1]) / 2, (e_actor.bounds[2] + e_actor.bounds[3]) / 2, (e_actor.bounds[4] + e_actor.bounds[5]) / 2]
+        assert sum((a - b) ** 2 for a, b in zip(b_center, e_center)) > 0.1
+    finally:
+        plot.close()
+
+    # Also verify a thin-z slab box keeps a +z B cue arrow strictly inside bounds_m
+    thin_pres = replace(
+        prepare_from_report(
+            report,
+            source_model=model,
+            source_mode="recorded",
+            title="Thin slab",
+        ),
+        bounds_m=(-5.0, 5.0, -5.0, 5.0, -0.2, 0.2),
+    )
+    plot2 = render_lorentz_pyvista(thin_pres, off_screen=True)
+    try:
+        plot2.subplot(0, 0)
+        b_actor2 = plot2.renderer.actors.get("lorentz_uniform_cue_magnetic_B0")
+        assert b_actor2 is not None
+        ab = b_actor2.bounds
+        assert -0.2 <= ab[4] and ab[5] <= 0.2
+    finally:
+        plot2.close()

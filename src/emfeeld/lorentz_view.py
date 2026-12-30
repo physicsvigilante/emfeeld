@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import textwrap
 
 import numpy as np
 
@@ -39,10 +40,57 @@ def _nz(val: float) -> float:
     return 0.0 if val == 0.0 else val
 
 
+def _wrap_text(text: str, width: int, *, subsequent_indent: str = "") -> str:
+    """Wrap long single-line labels cleanly without introducing VTK pipe characters."""
+    if len(text) <= width:
+        return text
+    return textwrap.fill(
+        text,
+        width=width,
+        subsequent_indent=subsequent_indent,
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
+
+
+def _uniform_cue_geometry(
+    lower: np.ndarray,
+    upper: np.ndarray,
+    direction: np.ndarray,
+    uniform_idx: int,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Place a schematic uniform-field arrow strictly inside [lower, upper]."""
+    dims = np.maximum(upper - lower, 1e-12)
+    span = float(np.max(dims))
+    norm = float(np.linalg.norm(direction))
+    unit_dir = direction / norm if norm > 0.0 else np.array([0.0, 0.0, 1.0])
+    # Fit arrow length strictly inside the box along every active axis.
+    max_axis_scale = min(
+        (0.70 * float(dims[i]) / abs(float(unit_dir[i])) for i in range(3) if abs(float(unit_dir[i])) > 1e-12),
+        default=0.16 * span,
+    )
+    cue_scale = min(0.16 * span, max_axis_scale)
+    half_extent = 0.5 * cue_scale * np.abs(unit_dir)
+    # Inset margin ensures the centered arrow shaft + arrowhead stay strictly inside bounds_m.
+    margin = np.minimum(np.maximum(half_extent + 0.06 * dims, 0.12 * dims), 0.45 * dims)
+    anchor = np.array([lower[0] + margin[0], upper[1] - margin[1], upper[2] - margin[2]], dtype=float)
+    # Separate multiple uniform cues (e.g. teal B and gold E) along the roomiest horizontal/vertical axis.
+    if uniform_idx > 0:
+        avail_y = max(0.0, (upper[1] - margin[1]) - (lower[1] + margin[1]))
+        step_y = min(0.18 * span, 0.35 * avail_y) if avail_y > 0.0 else 0.0
+        anchor[1] = max(lower[1] + margin[1], anchor[1] - step_y * uniform_idx)
+        if step_y == 0.0:
+            avail_x = max(0.0, (upper[0] - margin[0]) - (lower[0] + margin[0]))
+            step_x = min(0.18 * span, 0.35 * avail_x) if avail_x > 0.0 else 0.0
+            anchor[0] = min(upper[0] - margin[0], anchor[0] + step_x * uniform_idx)
+    start = anchor - 0.5 * cue_scale * unit_dir
+    return start, unit_dir, cue_scale
+
+
 def _format_hud(presentation: LorentzPresentation, frame, status_text: str) -> str:
     # Avoid '|' in VTK text actors, which treat pipes as tabular column separators.
     lines = [
-        f"Source: {presentation.source_mode}",
+        _wrap_text(f"Source: {presentation.source_mode}", 42, subsequent_indent="  "),
         f"Global status: {presentation.report_status}",
         f"Sample {frame.index + 1}/{presentation.samples},  t = {_nz(frame.time_s):.6g} s  ({status_text})",
         "",
@@ -59,8 +107,13 @@ def _format_hud(presentation: LorentzPresentation, frame, status_text: str) -> s
         drift_str = (
             "unavailable" if tr.normalized_energy_drift is None else f"{tr.normalized_energy_drift:.2e}"
         )
+        header = _wrap_text(
+            f"  [{cname}] {tr.id} (q={_nz(tr.charge_C):.3g} C, m={tr.mass_kg:.3g} kg)",
+            46,
+            subsequent_indent="    ",
+        )
         lines.append(
-            f"  [{cname}] {tr.id} (q={_nz(tr.charge_C):.3g} C, m={tr.mass_kg:.3g} kg)\n"
+            f"{header}\n"
             f"    r = ({_nz(pos[0]):.4g}, {_nz(pos[1]):.4g}, {_nz(pos[2]):.4g}) m,  speed = {_nz(spd):.4g} m/s\n"
             f"    K = {_nz(kin):.4g} J,  U_elec = {_nz(pot):.4g} J,  drift = {drift_str}"
         )
@@ -84,7 +137,7 @@ def _format_hud(presentation: LorentzPresentation, frame, status_text: str) -> s
             cues.append("orange ring = loop")
         if cues:
             lines.append("")
-            lines.append("Schematic cues: " + "; ".join(cues))
+            lines.append(_wrap_text("Schematic cues: " + "; ".join(cues), 46, subsequent_indent="  "))
     lines.extend(
         [
             "",
@@ -134,7 +187,8 @@ def render_lorentz_pyvista(
     )
     plot.subplot(0, 0)
     plot.set_background("#ffffff", all_renderers=False)
-    plot.add_title(presentation.title, font_size=11)
+    wrapped_title = _wrap_text(presentation.title, 44)
+    plot.add_title(wrapped_title, font_size=9 if "\n" in wrapped_title else 10)
 
     # Schematic source cues (only if hash-verified model was supplied/live-evaluated).
     uniform_idx = 0
@@ -218,10 +272,15 @@ def render_lorentz_pyvista(
                 plot.add_mesh(arrow, color="#d95f02", show_scalar_bar=False)
         elif src.kind in ("uniform_magnetic_field", "uniform") and src.direction is not None:
             direction = np.asarray(src.direction, dtype=float)
-            corner = np.array([lower[0], upper[1], upper[2]]) - np.array([0.0, 0.12 * span * uniform_idx, 0.0])
+            start_pt, unit_dir, cue_scale = _uniform_cue_geometry(lower, upper, direction, uniform_idx)
             color = "#008080" if src.domain == "magnetic" else "#c99700"
-            arrow = pv.Arrow(start=corner, direction=direction, scale=0.16 * span)
-            plot.add_mesh(arrow, color=color, show_scalar_bar=False)
+            arrow = pv.Arrow(start=start_pt, direction=unit_dir, scale=cue_scale)
+            plot.add_mesh(
+                arrow,
+                color=color,
+                show_scalar_bar=False,
+                name=f"lorentz_uniform_cue_{src.domain}_{src.id}",
+            )
             uniform_idx += 1
         elif src.domain == "electric" and src.kind == "point" and src.origin_m is not None:
             plot.add_points(

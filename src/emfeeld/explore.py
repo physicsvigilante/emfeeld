@@ -19,12 +19,13 @@ from fractions import Fraction
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 from typing import Any
 
 from . import model_cli, model_runs, sweeps
 from ._conductor_common import BOUND_M
-from ._io import file_inventory as _inventory
+from ._io import file_inventory as _inventory, windows_long_path
 from ._model_verify import _exact_json_equal
 from ._validation import (
     check_keys as _check_keys,
@@ -89,6 +90,9 @@ _VARIANT_OPERATIONS = (
     "add_particle",
     "remove_particle",
 )
+_TOP_LEVEL_ORIGINS = tuple(o for o in ORIGINS if o not in ("unknown", "computed_result"))
+_REPLACE_PROPERTY_CATEGORIES = ("component_property", "initial_condition", "external_input")
+_ALLOWED_SWEEP_INTENTS = ("teacher_hypothesis", "illustrative_exploration")
 _ALLOWED_SWEEP_ORIGINS = ("adopted_assumption", "illustrative_choice", "supplied_fact")
 _SCOPE_NOTE = (
     "declarative facade over existing immutable native backends; "
@@ -103,7 +107,7 @@ _VERIFICATION_NOTE = (
 def _load_spec(spec: dict | bytes | bytearray | str | Path) -> tuple[dict, bytes, Path | None]:
     """Decode strict JSON spec and return (parsed_dict, raw_bytes, source_path_or_none)."""
     if isinstance(spec, (str, Path)):
-        path = Path(spec)
+        path = windows_long_path(spec)
         raw = path.read_bytes()
         parsed = decode(raw)
         if not isinstance(parsed, dict):
@@ -126,12 +130,13 @@ def _validate_provenance(prov: Any, *, allow_unknown_or_computed: bool) -> dict:
     if not isinstance(prov, dict):
         raise ValueError("provenance must be an object")
     exact_keys(prov, ("origin", "reason", "evidence"))
+    allowed = ORIGINS if allow_unknown_or_computed else _TOP_LEVEL_ORIGINS
     if prov["origin"] not in ORIGINS:
-        raise ValueError(f"unknown provenance origin: {prov['origin']}")
+        raise ValueError(f"unknown provenance origin: {prov['origin']!r}; allowed values: {list(allowed)}")
     if not allow_unknown_or_computed and prov["origin"] in ("unknown", "computed_result"):
         raise ValueError(
             "top-level provenance origin must be an explicit literal origin "
-            "(not 'unknown' or 'computed_result')"
+            f"(not 'unknown' or 'computed_result'); allowed values: {list(_TOP_LEVEL_ORIGINS)}"
         )
     text(prov["reason"], "provenance.reason")
     text(prov["evidence"], "provenance.evidence")
@@ -148,7 +153,10 @@ def _validate_interpretation(interp: Any, kind: str) -> tuple[dict, bool]:
     )
     text(interp["statement"], "interpretation.statement")
     if interp["scenario_intent"] not in INTENTS:
-        raise ValueError(f"unknown interpretation scenario_intent: {interp['scenario_intent']}")
+        raise ValueError(
+            f"unknown interpretation scenario_intent: {interp['scenario_intent']!r}; "
+            f"allowed values: {list(INTENTS)}"
+        )
     if not isinstance(interp["assumptions"], list):
         raise ValueError("interpretation.assumptions must be an array")
     for item in interp["assumptions"]:
@@ -468,7 +476,9 @@ def _validate_variant_change(change: Any) -> None:
         raise ValueError("variant change must be an object")
     op = change.get("operation")
     if op not in _VARIANT_OPERATIONS:
-        raise ValueError(f"unsupported variant operation: {op}")
+        raise ValueError(
+            f"unsupported variant operation: {op!r}; allowed operations: {list(_VARIANT_OPERATIONS)}"
+        )
     common = ("operation", "category", "target_id", "expected_role")
     if op == "replace_property":
         exact_keys(change, (*common, "property", "value"), ("expected_value", "provenance"))
@@ -482,10 +492,41 @@ def _validate_variant_change(change: Any) -> None:
         exact_keys(change, common, ("expected_particle", "provenance"))
     identifier(change["target_id"])
     text(change["category"], "change.category")
-    if op == "replace_property":
-        text(change["property"], "change.property")
     if change["expected_role"] not in ("source", "particle"):
         raise ValueError("change.expected_role must be 'source' or 'particle'")
+    if op == "replace_property":
+        text(change["property"], "change.property")
+        if change["category"] not in _REPLACE_PROPERTY_CATEGORIES:
+            raise ValueError(
+                f"replace_property category must be one of {list(_REPLACE_PROPERTY_CATEGORIES)}, "
+                f"got {change['category']!r}"
+            )
+    else:
+        req_role = "source" if op.endswith("_source") else "particle"
+        if change["category"] != "structural_change":
+            raise ValueError(
+                f"variant operation '{op}' requires category='structural_change', "
+                f"got {change['category']!r}"
+            )
+        if change["expected_role"] != req_role:
+            raise ValueError(
+                f"variant operation '{op}' requires expected_role='{req_role}', "
+                f"got {change['expected_role']!r}"
+            )
+        if op == "add_source":
+            if not isinstance(change["source"], dict):
+                raise ValueError("add_source requires 'source' to be an object")
+            if "id" in change["source"]:
+                raise ValueError(
+                    "add_source.source must omit 'id' (the new source ID is specified by change.target_id)"
+                )
+        elif op == "add_particle":
+            if not isinstance(change["particle"], dict):
+                raise ValueError("add_particle requires 'particle' to be an object")
+            if "id" in change["particle"]:
+                raise ValueError(
+                    "add_particle.particle must omit 'id' (the new particle ID is specified by change.target_id)"
+                )
     if "provenance" in change:
         _validate_provenance(change["provenance"], allow_unknown_or_computed=True)
 
@@ -510,7 +551,10 @@ def _validate_variants_schema(raw_variants: Any, *, inherited_bounds: list[float
         seen_ids.add(vid)
         seen_lower.add(vid.lower())
         if var["scenario_intent"] not in INTENTS:
-            raise ValueError(f"variant '{vid}' has unknown scenario_intent: {var['scenario_intent']}")
+            raise ValueError(
+                f"variant '{vid}' has unknown scenario_intent: {var['scenario_intent']!r}; "
+                f"allowed values: {list(INTENTS)}"
+            )
         if "provenance" in var:
             _validate_provenance(var["provenance"], allow_unknown_or_computed=True)
         if "presentation" in var:
@@ -555,8 +599,11 @@ def _validate_sweeps_schema(raw_sweeps: Any) -> list[dict]:
         identifier(sw["target_id"])
         if sw["expected_role"] not in ("source", "particle"):
             raise ValueError(f"sweep '{sid}' expected_role must be 'source' or 'particle'")
-        if sw["scenario_intent"] not in ("teacher_hypothesis", "illustrative_exploration"):
-            raise ValueError(f"sweep '{sid}' requires hypothetical/illustrative scenario_intent")
+        if sw["scenario_intent"] not in _ALLOWED_SWEEP_INTENTS:
+            raise ValueError(
+                f"sweep '{sid}' requires hypothetical/illustrative scenario_intent; "
+                f"allowed values: {list(_ALLOWED_SWEEP_INTENTS)}"
+            )
         if not isinstance(sw["values"], list) or not 1 <= len(sw["values"]) <= sweeps.LIMIT:
             raise ValueError(f"sweep '{sid}' requires 1..{sweeps.LIMIT} values")
         if "provenance" in sw:
@@ -619,7 +666,7 @@ def _compile_spec(parsed: dict) -> dict[str, Any]:
     text(parsed["title"], "title")
     kind = parsed["kind"]
     if not isinstance(kind, str) or kind not in SUPPORTED_KINDS:
-        raise ValueError(f"unsupported explore kind: {kind}")
+        raise ValueError(f"unsupported explore kind: {kind!r}; allowed kinds: {list(SUPPORTED_KINDS)}")
 
     provenance = _validate_provenance(
         parsed["provenance"],
@@ -826,6 +873,13 @@ def _compile_spec(parsed: dict) -> dict[str, Any]:
             preview_sw_resolved.append(f"{sw['id']}:{sw['target_id']}.{sw['property']}")
     preview_var_resolved: list[str] = []
     for var in variants:
+        var_prov = var.get("provenance", provenance)
+        for ch in var["changes"]:
+            c_prov = ch.get("provenance", var_prov)
+            if ch["operation"] == "add_source":
+                validate_and_expand_source(kind, ch["source"], c_prov)
+            elif ch["operation"] == "add_particle":
+                validate_and_expand_particle(kind, ch["particle"], c_prov)
         try:
             _, var_notes = _compile_variant_proposal(var, dummy_ref, preview_parent, provenance)
             preview_var_resolved.extend(var_notes)
@@ -1371,18 +1425,32 @@ def validate_explore(spec: dict | bytes | bytearray | str | Path) -> dict[str, A
 def run_explore(spec: dict | bytes | bytearray | str | Path, output: str | Path) -> dict[str, Any]:
     """Compile and execute an explore_version: 1 specification into a fresh sealed directory."""
     parsed, raw, source_path = _load_spec(spec)
-    output_dir = Path(output)
-    if source_path is not None and (
-        output_dir.resolve() == source_path.resolve()
-        or source_path.resolve().is_relative_to(output_dir.resolve())
-        or (output_dir.exists() and source_path.samefile(output_dir))
-    ):
-        raise ValueError("output must not overwrite or enclose the input specification")
+    output_dir = windows_long_path(output)
+    if source_path is not None:
+        norm_out = windows_long_path(output_dir, threshold=0).resolve()
+        norm_src = windows_long_path(source_path, threshold=0).resolve()
+        if (
+            norm_out == norm_src
+            or norm_src.is_relative_to(norm_out)
+            or (output_dir.exists() and source_path.exists() and source_path.samefile(output_dir))
+        ):
+            raise ValueError("output must not overwrite or enclose the input specification")
     protect_saved_evidence(output_dir, new_directory=True)
     compiled = _compile_spec(parsed)
 
-    # Create fresh sealed workspace
-    output_dir.mkdir(parents=True, exist_ok=False)
+    # Create fresh sealed workspace; remove any unsealed partial directory on unexpected failure.
+    created_output = False
+    try:
+        output_dir.mkdir(parents=True, exist_ok=False)
+        created_output = True
+        return _execute_compiled_explore(compiled, raw, output_dir)
+    except BaseException:
+        if created_output:
+            shutil.rmtree(output_dir, ignore_errors=True)
+        raise
+
+
+def _execute_compiled_explore(compiled: dict[str, Any], raw: bytes, output_dir: Path) -> dict[str, Any]:
     inputs_dir = output_dir / "inputs"
     inputs_dir.mkdir()
     put(inputs_dir / "explore.json", raw)
@@ -1667,7 +1735,7 @@ def run_explore(spec: dict | bytes | bytearray | str | Path, output: str | Path)
 
 def inspect_explore(output: str | Path) -> dict[str, Any]:
     """Verify cryptographic and semantic integrity of a sealed explore directory."""
-    root = Path(output)
+    root = windows_long_path(output)
     integrity_path = root / "integrity.json"
     if not integrity_path.is_file():
         raise RevisionError("explore_integrity", "missing integrity.json in explore directory")

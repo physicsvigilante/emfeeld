@@ -8,6 +8,7 @@ import platform
 import sys
 import numpy as np
 import scipy
+from ._io import windows_long_path
 from .output_safety import protect_saved_evidence
 from .fields import G, epsilon_0
 from .scene import scene_from_json
@@ -34,16 +35,21 @@ def run_scene(scene):
 
 def _protect_input(scene_path, output_path):
     """Reject aliases, existing directories, and protected evidence before any solve or render."""
-    if output_path is not None and output_path.is_dir():
+    if output_path is None:
+        return
+    out_fs = windows_long_path(output_path)
+    scene_fs = windows_long_path(scene_path)
+    if out_fs.is_dir():
         raise ValueError("output path must be a file, not an existing directory")
-    if output_path is not None and (
-        output_path.resolve() == scene_path.resolve()
-        or (scene_path.is_dir() and output_path.resolve().is_relative_to(scene_path.resolve()))
-        or (output_path.exists() and scene_path.samefile(output_path))
+    norm_out = windows_long_path(out_fs, threshold=0).resolve()
+    norm_scene = windows_long_path(scene_fs, threshold=0).resolve()
+    if (
+        norm_out == norm_scene
+        or (scene_fs.is_dir() and norm_out.is_relative_to(norm_scene))
+        or (out_fs.exists() and scene_fs.exists() and scene_fs.samefile(out_fs))
     ):
         raise ValueError("output must not overwrite the input scene")
-    if output_path is not None:
-        protect_saved_evidence(output_path)
+    protect_saved_evidence(out_fs)
 
 
 def _save_npz(output, arrays):
@@ -83,14 +89,15 @@ def _save_screenshot_bytes(output: Path, raw: bytes) -> None:
     """Atomically write staged screenshot bytes to output."""
     if not raw:
         raise OSError("renderer did not produce a screenshot")
-    output.parent.mkdir(parents=True, exist_ok=True)
+    dest = windows_long_path(output)
+    dest.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="wb", dir=output.parent,
-                prefix=".emfeeld-", suffix=output.suffix, delete=False) as handle:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=dest.parent,
+                prefix=".emfeeld-", suffix=dest.suffix, delete=False) as handle:
             temporary = Path(handle.name)
             handle.write(raw)
-        os.replace(temporary, output)
+        os.replace(temporary, dest)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -101,21 +108,22 @@ def _view_target(target: Path, *, screenshot: Path | None, sample_index: int | N
 
     Recorded runs and saved Lorentz reports are strictly read-only playback (never re-solved).
     """
-    if target.is_dir():
+    target_fs = windows_long_path(target)
+    if target_fs.is_dir():
         if screenshot is not None and screenshot.suffix.lower() != ".png":
             raise ValueError("sealed recorded view screenshots require a .png file path")
-        if (target / "explore_report.json").is_file():
+        if (target_fs / "explore_report.json").is_file():
             from .explore import inspect_explore
 
-            rep = inspect_explore(target)
+            rep = inspect_explore(target_fs)
             if rep.get("category") != "named_model" or not rep.get("baseline", {}).get("render_ready", False):
                 raise ValueError(
                     "sealed explore baseline has no complete recorded 3D scene; "
                     "static/conductor values remain available and no extra motion was simulated"
                 )
-            run_dir = target / "baseline"
-        elif (target / "run.json").is_file() and (target / "integrity.json").is_file():
-            run_dir = target
+            run_dir = target_fs / "baseline"
+        elif (target_fs / "run.json").is_file() and (target_fs / "integrity.json").is_file():
+            run_dir = target_fs
         else:
             raise ValueError("directory must be a sealed emfeeld run or explore directory")
 
@@ -134,7 +142,7 @@ def _view_target(target: Path, *, screenshot: Path | None, sample_index: int | N
     if sample_index is not None:
         raise ValueError("--sample-index is only supported when viewing a sealed recorded run directory")
 
-    raw = target.read_bytes()
+    raw = target_fs.read_bytes()
     from .model_revisions import decode
 
     doc = decode(raw)
@@ -157,7 +165,7 @@ def _view_target(target: Path, *, screenshot: Path | None, sample_index: int | N
     if isinstance(doc, dict) and doc.get("kind") == "lorentz_motion":
         from .lorentz_view import load_presentation_for_cli, render_lorentz_pyvista
 
-        presentation = load_presentation_for_cli(target)
+        presentation = load_presentation_for_cli(target_fs)
         plot = render_lorentz_pyvista(presentation, off_screen=bool(screenshot))
         try:
             if screenshot:
