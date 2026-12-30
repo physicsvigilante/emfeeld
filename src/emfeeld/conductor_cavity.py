@@ -6,6 +6,7 @@ Display curves are field-line traces, never particle trajectories.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import json
 from .numeric_tokens import finite_float
@@ -199,12 +200,15 @@ class ConductorCavity:
                 {'id': 'q0', 'position_m': list(self.charge_position_m), 'charge_C': self.charge_C}
             ],
         }
-        if probes:
-            packet['probes'] = list(probes)
-        if surface_probes:
-            packet['surface_probes'] = list(surface_probes)
-        if charge_force_observations:
-            packet['charge_force_observations'] = list(charge_force_observations)
+        probes_list = deepcopy(list(probes))
+        surface_list = deepcopy(list(surface_probes))
+        force_list = deepcopy(list(charge_force_observations))
+        if probes_list:
+            packet['probes'] = probes_list
+        if surface_list:
+            packet['surface_probes'] = surface_list
+        if force_list:
+            packet['charge_force_observations'] = force_list
         return packet
 
     def summary(self):

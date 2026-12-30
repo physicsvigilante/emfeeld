@@ -305,11 +305,18 @@ class CircularCurrentLoop:
             raise ValueError("z_m outside bounded coordinate range")
         if self.current_A == 0.0:
             return np.zeros(3, dtype=float)
-        denom = math.hypot(self.radius_m, z) ** 3
-        scalar = mu_0 * self.current_A * self.radius_m * self.radius_m / (2.0 * denom)
-        if not math.isfinite(scalar) or scalar == 0.0:
-            raise ValueError("nonrepresentable nonzero axial magnetic field")
-        field = scalar * np.asarray(self.unit_normal, dtype=float)
-        if not np.isfinite(field).all() or not np.any(field):
-            raise ValueError("nonrepresentable B components")
-        return field
+        n_frac = tuple(Fraction(x) for x in self.normal)
+        n_sq = sum(c * c for c in n_frac)
+        with localcontext() as ctx:
+            ctx.prec = 64
+            n_norm = _frac_to_dec(n_sq).sqrt()
+            n_unit = tuple(_frac_to_dec(c) / n_norm for c in n_frac)
+            a_d = Decimal.from_float(self.radius_m)
+            z_d = Decimal.from_float(z)
+            r2_axis = a_d * a_d + z_d * z_d
+            r_axis = r2_axis.sqrt()
+            mu0_d = _frac_to_dec(Fraction(mu_0))
+            curr_d = _frac_to_dec(Fraction(self.current_A))
+            bz_d = (mu0_d * curr_d * a_d * a_d) / (Decimal(2) * r2_axis * r_axis)
+            b_vec = tuple(_dec_to_float_checked(bz_d * nu) for nu in n_unit)
+        return np.asarray(b_vec, dtype=float)

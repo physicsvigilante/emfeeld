@@ -280,3 +280,96 @@ def test_no_pyvista_import_on_cli_non_view_and_lesson_modules():
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_pr95_r1_fixes_axis_field_precision_capabilities_cli_preflight_and_cavity_iterables(tmp_path):
+    # P2-1: CircularCurrentLoop.axis_field must reject subnormal precision loss / flush-to-zero like field_at.
+    loop_sub = CircularCurrentLoop(center_m=(0.0, 0.0, 0.0), normal=(1.0, 1e-300, 0.0), radius_m=1e5, current_A=1e-6)
+    with pytest.raises(ValueError, match="lost precision"):
+        loop_sub.axis_field(0.0)
+    loop_flush = CircularCurrentLoop(center_m=(0.0, 0.0, 0.0), normal=(1.0, 1e-305, 0.0), radius_m=1e-8, current_A=1e-6)
+    with pytest.raises(ValueError, match="lost precision|underflowed"):
+        loop_flush.axis_field(1e5)
+
+    # P2-2: Capability catalogue commands.view_packet_note must not contradict explore_facade.unified_view_targets.
+    cat = capabilities.get_capabilities()
+    assert "does not accept observation packets" not in cat["commands"]["view_packet_note"]
+    assert "observation packet" in cat["commands"]["view_packet_note"]
+
+    # P2-3: --sample-index 0 rejected on capabilities, non-view commands, and non-sealed files.
+    with pytest.raises(SystemExit) as exc_cap:
+        cli.main(["capabilities", "--sample-index", "0"])
+    assert exc_cap.value.code == 2
+
+    scene_file = tmp_path / "s.json"
+    scene_file.write_bytes(
+        encode(
+            {
+                "schema_version": 1,
+                "title": "S",
+                "kind": "electric",
+                "sources": [{"type": "point", "charge_C": 1e-9}],
+                "bounds_m": [-2, 2, -2, 2, -2, 2],
+            }
+        )
+    )
+    with pytest.raises(SystemExit) as exc_val:
+        cli.main(["validate", str(scene_file), "--sample-index", "0"])
+    assert exc_val.value.code == 2
+    assert cli.main(["view", str(scene_file), "--sample-index", "0"]) == 2
+
+    # P2-3: Existing directory --screenshot rejected in preflight (both without and with .png suffix).
+    dir_nosuf = tmp_path / "existing_dir"
+    dir_nosuf.mkdir()
+    assert cli.main(["view", str(scene_file), "--screenshot", str(dir_nosuf)]) == 2
+    assert not (tmp_path / "existing_dir.png").exists()
+
+    dir_png = tmp_path / "existing_dir.png"
+    dir_png.mkdir()
+    assert cli.main(["view", str(scene_file), "--screenshot", str(dir_png)]) == 2
+
+    # P3-4: Non-.png --screenshot extension rejected for sealed directories.
+    lor_exp = tmp_path / "lor-exp-ext"
+    explore.run_explore(
+        {
+            "explore_version": 1,
+            "id": "lor-ext",
+            "title": "Lorentz ext test",
+            "kind": "lorentz_motion",
+            "provenance": _prov(),
+            "interpretation": _interp(),
+            "model": {
+                "magnetic_sources": [{"id": "b0", "type": "uniform_magnetic_field", "B_T": [0, 0, 1]}],
+                "particles": [
+                    {
+                        "id": "ion",
+                        "mass_kg": 1.0,
+                        "charge_C": 1.0,
+                        "position_m": [0, 0, 0],
+                        "velocity_m_s": [1, 0, 0],
+                    }
+                ],
+            },
+            "analysis": {"mode": "trajectory", "duration_s": 0.2, "samples": 5},
+            "observations": [
+                {"id": "p_end", "type": "trajectory_sample", "particle_id": "ion", "quantity": "position", "sample_index": 4}
+            ],
+        },
+        lor_exp,
+    )
+    bad_jpg = tmp_path / "shot.jpg"
+    assert cli.main(["view", str(lor_exp), "--screenshot", str(bad_jpg)]) == 2
+    assert not bad_jpg.exists()
+
+    # P3-5: ConductorCavity.to_conducting_cavity_packet handles empty generators & deep-copies nested dicts.
+    cav = conductor_cavity.ConductorCavity()
+    probe_dict = {"id": "p1", "position_m": [0.1, 0.2, 0.0]}
+    pkt = cav.to_conducting_cavity_packet(
+        probes=(x for x in ()),
+        surface_probes=[probe_dict],
+        charge_force_observations=(x for x in ()),
+    )
+    assert "probes" not in pkt
+    assert "charge_force_observations" not in pkt
+    probe_dict["position_m"][0] = 999.0
+    assert pkt["surface_probes"][0]["position_m"][0] == 0.1

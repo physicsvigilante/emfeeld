@@ -267,8 +267,8 @@ def get_capabilities() -> dict:
             'save_catalogue': 'python -m emfeeld capabilities --output capabilities.json',
             'validate_packet': 'python -m emfeeld.observations PACKET.json --validate-only',
             'execute_packet': 'python -m emfeeld.observations PACKET.json --output RESULT.json',
-            'view_scene': 'python -m emfeeld view SCENE.json',
-            'view_packet_note': 'Extract packet.scene as a standalone scene first; view does not accept observation packets.',
+            'view_scene': 'python -m emfeeld view TARGET [--screenshot PNG] [--sample-index N]',
+            'view_packet_note': 'Accepts scene JSON, observation packet JSON (validated before display), lorentz_motion model/report JSON, and sealed render-ready model_runs or explore directories (recorded views never re-solve).',
             'verify': 'python tools/replay_packets.py MANIFEST.json --output NEW_OUTPUT_DIRECTORY',
         },
         'static_magnetic_field': {

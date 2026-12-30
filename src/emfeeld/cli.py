@@ -33,7 +33,9 @@ def run_scene(scene):
 
 
 def _protect_input(scene_path, output_path):
-    """Reject aliases as well as equal names before any solve or rendering."""
+    """Reject aliases, existing directories, and protected evidence before any solve or render."""
+    if output_path is not None and output_path.is_dir():
+        raise ValueError("output path must be a file, not an existing directory")
     if output_path is not None and (
         output_path.resolve() == scene_path.resolve()
         or (scene_path.is_dir() and output_path.resolve().is_relative_to(scene_path.resolve()))
@@ -94,12 +96,14 @@ def _save_screenshot_bytes(output: Path, raw: bytes) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _view_target(target: Path, *, screenshot: Path | None, sample_index: int) -> None:
+def _view_target(target: Path, *, screenshot: Path | None, sample_index: int | None) -> None:
     """Unified viewer dispatch across scenes, observation packets, Lorentz files, and sealed dirs.
 
     Recorded runs and saved Lorentz reports are strictly read-only playback (never re-solved).
     """
     if target.is_dir():
+        if screenshot is not None and screenshot.suffix.lower() != ".png":
+            raise ValueError("sealed recorded view screenshots require a .png file path")
         if (target / "explore_report.json").is_file():
             from .explore import inspect_explore
 
@@ -117,16 +121,17 @@ def _view_target(target: Path, *, screenshot: Path | None, sample_index: int) ->
 
         from .model_runs import present_run
 
+        idx = 0 if sample_index is None else sample_index
         if screenshot is None:
-            present_run(run_dir, sample_index=sample_index)
+            present_run(run_dir, sample_index=idx)
             return
         with tempfile.TemporaryDirectory(prefix=".emfeeld-view-") as tmp:
             stage = Path(tmp) / "shot"
-            present_run(run_dir, sample_index=sample_index, screenshot_directory=stage)
+            present_run(run_dir, sample_index=idx, screenshot_directory=stage)
             _save_screenshot_bytes(screenshot, (stage / "frame.png").read_bytes())
         return
 
-    if sample_index != 0:
+    if sample_index is not None:
         raise ValueError("--sample-index is only supported when viewing a sealed recorded run directory")
 
     raw = target.read_bytes()
@@ -135,11 +140,10 @@ def _view_target(target: Path, *, screenshot: Path | None, sample_index: int) ->
     doc = decode(raw)
     if isinstance(doc, dict) and "observation_schema_version" in doc:
         from .observations import packet_from_dict
-        from .scene import scene_from_dict
+
+        scene, _ = packet_from_dict(doc)
         from .viewer import make_plotter
 
-        packet_from_dict(doc)
-        scene = scene_from_dict(doc["scene"])
         plot = make_plotter(scene, off_screen=bool(screenshot))
         try:
             if screenshot:
@@ -191,10 +195,10 @@ def main(argv=None):
     parser.add_argument("scene", type=Path, nargs="?")
     parser.add_argument("--output", type=Path, help="NPZ for run, JSON for capabilities, magnetic-field, lorentz-motion, grounded-plane, conducting-sphere or conducting-cavity")
     parser.add_argument("--screenshot", type=Path, help="view only: offscreen PNG instead of desktop window")
-    parser.add_argument("--sample-index", type=int, default=0, help="view only (sealed recorded runs): zero-based saved sample index")
+    parser.add_argument("--sample-index", type=int, default=None, help="view only (sealed recorded runs): zero-based saved sample index")
     args = parser.parse_args(argv)
     if args.command == "capabilities":
-        if args.scene is not None or args.screenshot is not None or args.sample_index != 0:
+        if args.scene is not None or args.screenshot is not None or args.sample_index is not None:
             parser.error("capabilities takes no scene, screenshot, or sample-index")
         from .capabilities import main as capabilities_main
         return capabilities_main(["--output", str(args.output)] if args.output is not None else [])
@@ -204,9 +208,9 @@ def main(argv=None):
         parser.error("--output requires run, magnetic-field, lorentz-motion, grounded-plane, conducting-sphere, conducting-cavity or capabilities")
     if args.screenshot and args.command != "view":
         parser.error("--screenshot is only valid with view")
-    if args.sample_index != 0 and args.command != "view":
+    if args.sample_index is not None and args.command != "view":
         parser.error("--sample-index is only valid with view")
-    if args.sample_index < 0:
+    if args.sample_index is not None and args.sample_index < 0:
         parser.error("--sample-index must be nonnegative")
     try:
         # PyVista appends .png when the requested screenshot has no extension.
